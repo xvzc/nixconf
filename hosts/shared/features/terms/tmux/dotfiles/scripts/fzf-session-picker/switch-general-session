@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+
+# The session picker (see list-session for the projects config and the rows).
+#
+# Running sessions are listed by their panes: the current session first, then
+# the other running sessions (except names outside the config starting with __)
+# by session_last_attached, newest first, then projects not yet running, dim.
+# Each pane is a row, the session name bold green in a column padded to the
+# longest one. A session with one pane leads to it with a dim ╌,
+# "<session>   ╌ <pane>"; one with several panes shows its name on the first
+# row only, joined as a tree: ┬╌, then ├╌ and └╌ below (there are no dashed
+# corners or tees).
+# A session named <base>/<topic>, split on the first /, is listed after the
+# panes of <base>, sorted by topic. A session with no panes to list is a row of
+# its own.
+# On select: switch to existing session, create new one at the given root, or
+# jump to the selected pane.
+# With a query the list shows the search view, a separate row field where
+# every pane row reads "<session>    <pane>", so a session name matches all of
+# its panes.
+#
+# Usage: switch-general-session            pick in fzf
+#        switch-general-session <name>     switch to (or create) the session or project
+#        switch-general-session --list     print the rows fzf would get
+
+_start_ms=$(date +%s%3N)
+_log_file="$(dirname "$0")/log"
+trap 'printf "%s [switch-general-session] %dms\n" "$(date +"%Y-%m-%d %H:%M:%S")" "$(( $(date +%s%3N) - _start_ms ))" >> "$_log_file"' EXIT
+
+source "$(dirname "$0")/list-session"
+
+# fzf with the rows on stdin; prints the selected row. Inside tmux it runs in a
+# modal floating pane (scripts/modal-pane: a click outside, Escape, C-c or C-s
+# again closes it), opened only once the rows are ready, so it never shows
+# blank. The pane is gone when this returns.
+pick() {
+  if [[ -z "$TMUX" ]]; then
+    fzf "$@"
+    return
+  fi
+  local dir channel pane
+  dir="$(mktemp -d)"
+  channel="switch-general-session-$$"
+  cat >"$dir/rows"
+  {
+    printf 'export TERM=%q FZF_DEFAULT_OPTS=%q FZF_DEFAULT_OPTS_FILE=%q\n' \
+      "$TERM" "${FZF_DEFAULT_OPTS:-}" "${FZF_DEFAULT_OPTS_FILE:-}"
+    # Closing the pane hangs up on it: the signal must still reach the waiter.
+    printf 'trap %q EXIT\ntrap exit HUP TERM INT\n' "tmux wait-for -S $channel"
+    printf '%q ' fzf "$@"
+    printf '<%q >%q\n' "$dir/rows" "$dir/out"
+  } >"$dir/run"
+  pane="$("$list_session_dir/../modal-pane" -P -n sessions -w 70 -h 30 -B none -- bash "$dir/run")"
+  # Empty: C-s closed the picker that was open instead.
+  if [[ -n "$pane" ]]; then
+    tmux wait-for "$channel"
+    # A modal pane keeps the focus, so it must be gone before the switch.
+    tmux kill-pane -t "$pane" 2>/dev/null || true
+    cat "$dir/out" 2>/dev/null || true
+  fi
+  rm -rf "$dir"
+}
+
+check_projects_config
+
+list_only=""
+query=""
+if [[ "$1" == --list ]]; then
+  list_only=1
+else
+  query="$1"
+fi
+
+start_session_queries
+load_projects
+collect_sessions
+
+if [[ -n "$TMUX" && -z "$list_only" ]]; then
+  if [[ "$current_session" == "scratch" || "$current_session" == opencode_* ]]; then
+    tmux detach-client
+  fi
+fi
+
+# The argument path matches by session/project name only, so it skips panes.
+if [[ -z "$query" ]]; then
+  collect_pane_processes
+  collect_panes
+fi
+
+for ((i = 0; i < ${#named_names[@]}; i++)); do
+  session="${named_names[$i]//./_}"
+  [[ -n "${running_groups[$session]}" ]] || continue
+  add_running_session "${named_names[$i]}" "$session" "${named_names[$i]}" "${named_paths_raw[$i]}"
+done
+for ((i = 0; i < ${#lookup_names[@]}; i++)); do
+  session="${lookup_names[$i]//./_}"
+  [[ -n "${running_groups[$session]}" ]] || continue
+  add_running_session "${lookup_names[$i]}" "$session" "" "${lookup_paths_raw[$i]}"
+done
+if [[ -z "$query" ]]; then
+  for session in "${existing[@]}"; do
+    session_group "$session"
+    group="$REPLY"
+    in_array "$group" "${shown_sessions[@]}" && continue
+    [[ "$group" == __* && "$group" != "$current_group" ]] && continue
+    in_array "$group" "${existing[@]}" && session="$group"
+    add_running_session "$group" "$group" "" "" "$session"
+  done
+fi
+for ((i = 0; i < ${#named_names[@]}; i++)); do
+  session="${named_names[$i]//./_}"
+  in_array "$session" "${existing[@]}" "${shown_sessions[@]}" && continue
+  add_entry $'\033[2m'"${named_names[$i]}"$'\033[0m' "${named_names[$i]}" "$session" "${named_names[$i]}" "${named_paths_raw[$i]}"
+done
+for ((i = 0; i < ${#lookup_names[@]}; i++)); do
+  session="${lookup_names[$i]//./_}"
+  in_array "$session" "${existing[@]}" "${shown_sessions[@]}" && continue
+  add_entry $'\033[2m'"${lookup_names[$i]}"$'\033[0m' "${lookup_names[$i]}" "$session" "" "${lookup_paths_raw[$i]}"
+done
+
+running_rows=()
+in_array "$current_group" "${shown_sessions[@]}" && mapfile -t -O 0 running_rows <<<"${session_rows[$current_group]}"
+while IFS=$'\t' read -r _ session; do
+  [[ "$session" == "$current_group" ]] && continue
+  mapfile -t -O "${#running_rows[@]}" running_rows <<<"${session_rows[$session]}"
+done < <(
+  for session in "${shown_sessions[@]}"; do
+    printf '%s\t%s\n' "${group_last_attached[$session]:-0}" "$session"
+  done | LC_ALL=C sort -t$'\t' -k1,1nr -k2,2
+)
+rows=("${running_rows[@]}" "${rows[@]}")
+
+if [[ -n "$list_only" ]]; then
+  ((${#rows[@]})) && printf '%s\n' "${rows[@]}"
+  exit 0
+fi
+
+[[ ${#rows[@]} -eq 0 ]] && exit 0
+
+session_name=""
+project_key=""
+workdir=""
+
+if [[ -n "$query" ]]; then
+  for ((i = 0; i < ${#entry_labels[@]}; i++)); do
+    if [[ "${entry_labels[$i]}" == "$query" ]]; then
+      session_name="${session_names[$i]}"
+      project_key="${project_keys[$i]}"
+      workdir="${paths[$i]%/}"
+      break
+    fi
+  done
+  if [[ -z "$session_name" ]]; then
+    echo "switch-general-session: no session matching '$query'" >&2
+    exit 1
+  fi
+else
+  selected=$(
+    printf '%s\n' "${rows[@]}" |
+      pick \
+        --no-height \
+        --bind=ctrl-z:ignore \
+        --delimiter=$'\t' \
+        --with-nth=3 \
+        --ansi \
+        --layout=reverse \
+        --with-shell="$BASH -c" \
+        --bind="change:transform:[[ -n \$FZF_QUERY ]] && echo 'change-with-nth(4)' || echo 'change-with-nth(3)'" \
+        --algo=v1 \
+        --color='bg+:#3d4d66,fg+:#e0dada:regular,gutter:#313f54' \
+        --highlight-line \
+        --no-sort
+  )
+
+  [[ -z "$selected" ]] && exit 0
+
+  IFS=$'\t' read -r selected_type selected_target _ <<<"$selected"
+
+  if [[ "$selected_type" == "pane" ]]; then
+    pane_session="$(tmux display-message -p -t "$selected_target" '#{session_id}' 2>/dev/null)" || exit 0
+    select_pane=(select-window -t "$selected_target" \; select-pane -t "$selected_target")
+    if [[ -z "$TMUX" ]]; then
+      tmux "${select_pane[@]}" \; attach-session -t "$pane_session"
+    elif [[ "$pane_session" == "$current_session_id" ]]; then
+      tmux "${select_pane[@]}"
+    else
+      tmux switch-client -t "$pane_session" \; "${select_pane[@]}"
+    fi
+    exit 0
+  fi
+
+  session_name="${session_names[$selected_target]}"
+  project_key="${project_keys[$selected_target]}"
+  workdir="${paths[$selected_target]%/}"
+fi
+
+if [[ -n "$TMUX" ]]; then
+  attach_cmd="switch-client"
+else
+  attach_cmd="attach-session"
+fi
+
+if in_array "$session_name" "${existing[@]}"; then
+  session_id="${session_ids[$session_name]}"
+  [[ -n "$project_key" ]] && apply_session_variables "$session_id" "$project_key"
+  if [[ -n "$TMUX" ]]; then
+    tmux "$attach_cmd" -t "$session_id"
+  else
+    tmux "$attach_cmd" -t "$session_id"
+  fi
+else
+  new_session_env_args=()
+  if [[ -n "$project_key" ]]; then
+    collect_session_variables "$project_key"
+    for ((i = 0; i < ${#session_variable_names[@]}; i++)); do
+      new_session_env_args+=("-e" "${session_variable_names[$i]}=${session_variable_values[$i]}")
+    done
+  fi
+
+  if [[ -n "$TMUX" ]]; then
+    session_id="$(tmux new-session "${new_session_env_args[@]}" -d -P -F '#{session_id}' -s "$session_name" -c "$workdir")"
+  else
+    tmux new-session "${new_session_env_args[@]}" -s "$session_name" -c "$workdir"
+    session_id="$session_name"
+  fi
+  [[ "$workdir" != "$HOME" ]] &&
+    tmux setenv -t "$session_id" TMUX_SESSION_ROOT_DIR "$workdir"
+  [[ -n "$project_key" ]] && apply_session_variables "$session_id" "$project_key"
+  [[ -n "$TMUX" ]] && tmux switch-client -t "$session_id"
+fi

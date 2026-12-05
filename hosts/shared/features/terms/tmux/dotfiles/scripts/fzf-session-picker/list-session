@@ -1,0 +1,401 @@
+#!/usr/bin/env bash
+
+# The common part of the session picker (switch-general-session), sourced by
+# it: the projects, the running sessions and their panes, and the helpers that
+# build and style the tree rows. Sourcing it only defines variables and
+# functions.
+#
+# Uses ~/.config/tmux/projects.json by default.
+# Schema:
+# {
+#   "lookupDirs": ["~/personal"],
+#   "named": {
+#     "main": { "root": "~" },
+#     "pi": {
+#       "root": "~/.config/pi",
+#       "env": { "PI_CODING_AGENT_DIR": "~/.config/pi/agent" }
+#     }
+#   }
+# }
+#
+# A session named <base>/<topic>, split on the first /, belongs to the tree of
+# <base>.
+#
+# Rows are "<type>\t<target>\t<display>\t<search display>", the display fields
+# for fzf's --with-nth=3 (list view) and 4 (search view).
+# A pane is labeled by the process it really runs (see pane-process, which
+# follows wrappers like `devenv shell` into their own pty), or by its
+# pane_current_command, cut to 20 columns.
+# Session names are cut to 20 columns.
+
+list_session_dir="$(dirname "${BASH_SOURCE[0]}")"
+picker_name="${0##*/}"
+projects_config="${TMUX_PROJECTS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/tmux/projects.json}"
+
+# Exits when the projects config cannot be read.
+check_projects_config() {
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "$picker_name: jq is required to read $projects_config" >&2
+    exit 1
+  fi
+
+  if [[ ! -f "$projects_config" ]]; then
+    echo "$picker_name: projects config not found: $projects_config" >&2
+    exit 1
+  fi
+}
+
+# Sets REPLY to the session whose tree holds the given session.
+session_group() {
+  REPLY="$1"
+  [[ "$REPLY" == ?*/?* ]] && REPLY="${REPLY%%/*}"
+}
+
+in_array() {
+  local needle="$1"
+  shift
+  for item; do [[ "$item" == "$needle" ]] && return 0; done
+  return 1
+}
+
+expand_value() {
+  local value="$1"
+  value="${value/#\~/$HOME}"
+  value="${value//\$HOME/$HOME}"
+  value="${value//\$\{HOME\}/$HOME}"
+  printf '%s\n' "$value"
+}
+
+session_variable_names=()
+session_variable_values=()
+
+collect_session_variables() {
+  local project_key="$1"
+  local name value
+
+  session_variable_names=()
+  session_variable_values=()
+
+  while IFS=$'\t' read -r name value; do
+    [[ -n "$name" ]] || continue
+    value="$(expand_value "$value")"
+    session_variable_names+=("$name")
+    session_variable_values+=("$value")
+  done < <(
+    jq -r --arg key "$project_key" '
+      (.named[$key].env // {})
+      | to_entries[]
+      | [.key, (.value | tostring)]
+      | @tsv
+    ' "$projects_config"
+  )
+}
+
+apply_session_variables() {
+  local target_session="$1"
+  local project_key="$2"
+  local i
+
+  collect_session_variables "$project_key"
+  for ((i = 0; i < ${#session_variable_names[@]}; i++)); do
+    tmux setenv -t "$target_session" "${session_variable_names[$i]}" "${session_variable_values[$i]}"
+  done
+}
+
+named_names=()
+named_paths_raw=()
+lookup_names=()
+lookup_paths_raw=()
+
+_cache_file="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-switch-session"
+
+_cache_valid() {
+  [[ -f "$_cache_file" ]] || return 1
+  local stored_key
+  IFS= read -r stored_key <"$_cache_file"
+  [[ "$stored_key" == "#$_cache_key" ]] || return 1
+  [[ "$projects_config" -nt "$_cache_file" ]] && return 1
+
+  local _ldir
+  while IFS= read -r _ldir; do
+    _ldir="$(expand_value "$_ldir")"
+    [[ -d "$_ldir" && "$_ldir" -nt "$_cache_file" ]] && return 1
+  done < <(jq -r '.lookupDirs // [] | .[]' "$projects_config")
+
+  return 0
+}
+
+# Fills named_* (the named projects) and lookup_* (the directories in
+# lookupDirs), from a cache while the config and the lookup dirs are unchanged.
+load_projects() {
+  local _type _name _path name root dir subdir i
+
+  _cache_key="$projects_config:$(jq -c '{lookupDirs:(.lookupDirs // []),named:(.named // {})}' "$projects_config" | cksum | awk '{print $1":"$2}')"
+
+  if _cache_valid; then
+    while IFS=$'\t' read -r _type _name _path; do
+      [[ "$_type" == '#'* ]] && continue
+      case "$_type" in
+      N)
+        named_names+=("$_name")
+        named_paths_raw+=("$_path")
+        ;;
+      L)
+        lookup_names+=("$_name")
+        lookup_paths_raw+=("$_path")
+        ;;
+      esac
+    done <"$_cache_file"
+    return
+  fi
+
+  while IFS=$'\t' read -r name root; do
+    [[ -n "$name" && -n "$root" ]] || continue
+    root="$(expand_value "$root")"
+    [[ -d "$root" ]] || continue
+    named_names+=("$name")
+    named_paths_raw+=("$root")
+  done < <(
+    jq -r '
+      .named // {}
+      | to_entries[]
+      | select(.value.root != null)
+      | [.key, .value.root]
+      | @tsv
+    ' "$projects_config"
+  )
+
+  while IFS= read -r dir; do
+    dir="$(expand_value "$dir")"
+    [[ -d "$dir" ]] || continue
+    for subdir in "$dir"/*/; do
+      [[ -d "$subdir" ]] || continue
+      lookup_names+=("$(basename "$subdir")")
+      lookup_paths_raw+=("$subdir")
+    done
+  done < <(jq -r '.lookupDirs // [] | .[]' "$projects_config")
+
+  mkdir -p "$(dirname "$_cache_file")"
+  {
+    printf '#%s\n' "$_cache_key"
+    for ((i = 0; i < ${#named_names[@]}; i++)); do
+      printf 'N\t%s\t%s\n' "${named_names[$i]}" "${named_paths_raw[$i]}"
+    done
+    for ((i = 0; i < ${#lookup_names[@]}; i++)); do
+      printf 'L\t%s\t%s\n' "${lookup_names[$i]}" "${lookup_paths_raw[$i]}"
+    done
+  } >"$_cache_file"
+}
+
+# Fires both tmux queries in parallel via process substitution; collect_sessions
+# reads them, so the projects can be loaded in between.
+start_session_queries() {
+  exec 3< <(tmux list-sessions -F '#{session_last_attached} #{session_id} #{session_name}' 2>/dev/null)
+  exec 4< <(tmux display-message -p '#{pane_id} #{session_id} #S' 2>/dev/null)
+}
+
+# Collects the results of start_session_queries.
+# running_groups marks the groups that have a running session.
+# group_last_attached holds the newest attach among the sessions of a group.
+declare -A session_ids running_groups group_last_attached
+existing=()
+collect_sessions() {
+  local line last_attached name
+
+  while IFS= read -r line; do
+    last_attached="${line%% *}"
+    line="${line#* }"
+    name="${line#* }"
+    existing+=("$name")
+    session_ids[$name]="${line%% *}"
+    session_group "$name"
+    running_groups[$REPLY]=1
+    ((last_attached > ${group_last_attached[$REPLY]:-0})) && group_last_attached[$REPLY]="$last_attached"
+  done <&3
+  exec 3<&-
+  read -r current_pane current_session_id current_session <&4
+  exec 4<&-
+
+  # Outside tmux, display-message may resolve #S to an unattached/default session.
+  # That is not the current client session, so it must not be listed first or
+  # get the current-pane marker.
+  if [[ -z "$TMUX" ]]; then
+    current_pane=""
+    current_session_id=""
+    current_session=""
+  fi
+  session_group "$current_session"
+  current_group="$REPLY"
+}
+
+rows=()
+entry_labels=()
+session_names=()
+project_keys=()
+paths=()
+
+# An empty display records the entry for name matching without listing it.
+# The search view shows the display unless a separate one is given.
+add_entry() {
+  local display="$1"
+  local label="$2"
+  local session_name="$3"
+  local project_key="$4"
+  local path="$5"
+  local search_display="${6:-$display}"
+
+  [[ -n "$display" ]] &&
+    rows+=("entry"$'\t'"${#entry_labels[@]}"$'\t'"$display"$'\t'"$search_display")
+  entry_labels+=("$label")
+  session_names+=("$session_name")
+  project_keys+=("$project_key")
+  paths+=("$path")
+}
+
+declare -A pane_processes session_panes session_topics session_rows
+pane_ids=()
+pane_lefts=()
+pane_session_names=()
+session_width=0
+shown_sessions=()
+
+# Sets REPLY to the value, cut to the given width with a closing …
+truncate_column() {
+  REPLY="$1"
+  ((${#REPLY} > $2)) && REPLY="${REPLY:0:$2-1}…"
+}
+
+# Maps each pane pid to the name pane-process resolves for it.
+collect_pane_processes() {
+  local pids=() names=() i
+
+  mapfile -t pids < <(tmux list-panes -a -F '#{pane_pid}' 2>/dev/null)
+  ((${#pids[@]})) || return 0
+  mapfile -t names < <("$list_session_dir/../pane-process" "${pids[@]}")
+  for i in "${!pids[@]}"; do
+    pane_processes[${pids[i]}]="${names[i]}"
+  done
+}
+
+collect_panes() {
+  local sep=$'\x1f'
+  local session pane command pane_pid left name group listed
+
+  while IFS="$sep" read -r session pane command pane_pid; do
+    session_group "$session"
+    group="$REPLY"
+    # Sessions that are not listed do not widen the columns.
+    listed=""
+    if [[ "$group" != __* || "$group" == "$current_group" ]] ||
+      in_array "$group" "${named_names[@]//./_}" "${lookup_names[@]//./_}"; then
+      listed=1
+    fi
+    truncate_column "$session" 20
+    pane_session_names+=("$REPLY")
+    [[ -n "$listed" ]] && ((${#REPLY} > session_width)) && session_width=${#REPLY}
+    name="$command"
+    [[ -n "$pane_pid" ]] && name="${pane_processes[$pane_pid]:-$command}"
+    name="${name##*/}"
+    name="${name#-}"
+    truncate_column "${name//[[:cntrl:]]/ }" 20
+    left="$REPLY"
+    [[ "$session" != "$group" && -z "${session_panes[$session]}" ]] &&
+      session_topics[$group]+="${session#*/}"$'\n'
+    session_panes[$session]+="${#pane_ids[@]} "
+    pane_ids+=("$pane")
+    pane_lefts+=("$left")
+  done < <(tmux list-panes -a -F "#{session_name}$sep#{pane_id}$sep#{pane_current_command}$sep#{pane_pid}" 2>/dev/null)
+}
+
+# Sets REPLY to the session name in bold green, padded to the session column.
+session_column() {
+  printf -v REPLY '\033[1;32m%s\033[0m%*s' "$1" "$((session_width - ${#1}))" ''
+}
+
+# Sets REPLY to the tree glyph of row i of the rows 0..last: none for a lone
+# row, ┬╌ for the first, └╌ for the last and ├╌ between.
+tree_glyph() {
+  local i="$1" last="$2"
+
+  if ((last == 0)); then
+    REPLY=""
+  elif ((i == 0)); then
+    REPLY="┬╌"
+  elif ((i == last)); then
+    REPLY="└╌"
+  else
+    REPLY="├╌"
+  fi
+}
+
+# Sets REPLY to the name column of a tree row: a lone row leads to its row
+# with a dim ╌, "<name>  ╌"; in a tree the name shows on the first row only,
+# joined by the dim glyph.
+tree_name_column() {
+  local name="$1" glyph="$2" show_name="$3"
+
+  session_column "$name"
+  if [[ -z "$glyph" ]]; then
+    REPLY+="  "$'\033[2m╌\033[0m'
+  else
+    [[ "$show_name" != 1 ]] && printf -v REPLY '%*s' "$session_width" ''
+    REPLY+=" "$'\033[2m'"$glyph"$'\033[0m'
+  fi
+}
+
+add_pane_row() {
+  local i="$1" glyph="$2" show_name="$3"
+  local left="${pane_lefts[$i]}" name="${pane_session_names[$i]}"
+  local separator=" " name_column search_column
+
+  [[ "${pane_ids[$i]}" == "$current_pane" ]] && separator="•"
+  session_column "$name"
+  search_column="$REPLY"
+  tree_name_column "$name" "$glyph" "$show_name"
+  name_column="$REPLY"
+  rows+=("pane"$'\t'"${pane_ids[$i]}"$'\t'"$name_column$separator$left"$'\t'"$search_column   $separator$left")
+}
+
+# Adds the pane rows of a session: a lone pane, or rows joined as a tree with
+# the name shown on the first row only.
+add_pane_rows() {
+  local session="$1"
+  local indexes i last
+
+  read -r -a indexes <<<"${session_panes[$session]}"
+  last=$((${#indexes[@]} - 1))
+  for ((i = 0; i <= last; i++)); do
+    tree_glyph "$i" "$last"
+    add_pane_row "${indexes[$i]}" "$REPLY" "$((i == 0))"
+  done
+}
+
+# Collects the rows of a running session, its panes and then the panes of its
+# topic sessions, to be placed by recency. Selecting a pane row switches to its
+# session; a session is a row of its own only when it has no panes to list.
+add_running_session() {
+  local name="$1" session="$2" project_key="$3" path="$4" entry_session="${5:-$2}"
+  local first_row=${#rows[@]}
+  local topics=() topic display=""
+
+  if in_array "$session" "${shown_sessions[@]}"; then
+    add_entry "" "$name" "$session" "$project_key" "$path"
+    return
+  fi
+  shown_sessions+=("$session")
+
+  [[ -n "${session_topics[$session]}" ]] &&
+    mapfile -t topics < <(printf '%s' "${session_topics[$session]}" | LC_ALL=C sort)
+  [[ -z "${session_panes[$session]}" && ${#topics[@]} -eq 0 ]] &&
+    display=$'\033[1;32m'"$name"$'\033[0m'
+  add_entry "$display" "$name" "$entry_session" "$project_key" "$path"
+  add_pane_rows "$session"
+  for topic in "${topics[@]}"; do
+    add_entry "" "$session/$topic" "$session/$topic" "" ""
+    add_pane_rows "$session/$topic"
+  done
+
+  local IFS=$'\n'
+  session_rows[$session]="${rows[*]:first_row}"
+  rows=("${rows[@]:0:first_row}")
+}

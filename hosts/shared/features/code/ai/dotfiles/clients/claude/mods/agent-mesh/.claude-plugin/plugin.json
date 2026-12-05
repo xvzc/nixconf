@@ -1,0 +1,5 @@
+{
+  "name": "agent-mesh",
+  "version": "0.2.0",
+  "description": "Shares this session's state with other devices over the agent mesh, and sends and receives messages between agents"
+}

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+
+# Opens a command in a modal floating pane, centred in the current window: a
+# click outside it, Escape or C-c closes it (new-pane -O -C -D), and so does the
+# command exiting. The pane is named, so the key that opens it closes it again;
+# another open modal pane is closed first, as a window holds only one.
+#
+# Usage: modal-pane [-P] -n <name> -w <width[%]> -h <height[%]> [-T <title>] [-B <border-lines>] -- <command> [args...]
+#
+# -P prints the new pane's ID; nothing when the key closed its open pane instead.
+#
+# -T shows a title on the top border (pane-border-format in tmux.extra.conf);
+# -B none leaves the border to the command, such as fzf's own.
+
+set -euo pipefail
+
+print=""
+name=""
+width=""
+height=""
+title=""
+border=""
+while (($#)); do
+  case "$1" in
+  -P) print=1; shift ;;
+  -n) name="$2"; shift 2 ;;
+  -w) width="$2"; shift 2 ;;
+  -h) height="$2"; shift 2 ;;
+  -T) title="$2"; shift 2 ;;
+  -B) border="$2"; shift 2 ;;
+  --) shift; break ;;
+  *) echo "modal-pane: unknown option '$1'" >&2; exit 2 ;;
+  esac
+done
+if [[ -z "$name" || -z "$width" || -z "$height" || $# -eq 0 ]]; then
+  echo "usage: modal-pane [-P] -n <name> -w <width[%]> -h <height[%]> [-T <title>] [-B <border-lines>] -- <command> [args...]" >&2
+  exit 2
+fi
+
+IFS=$'\t' read -r window_id window_width window_height active_pane active_modal active_name < <(
+  tmux display-message -p "#{window_id}	#{window_width}	#{window_height}	#{pane_id}	#{pane_modal_flag}	#{@modal_name}"
+)
+
+# The modal pane is always the active one.
+if [[ "$active_modal" == 1 ]]; then
+  tmux kill-pane -t "$active_pane"
+  [[ "$active_name" == "$name" ]] && exit 0
+fi
+
+# Columns or lines; N% of `whole`; never more than `whole`.
+size() {
+  local value="$1" whole="$2" n
+  if [[ "$value" == *% ]]; then
+    n=$((whole * ${value%\%} / 100))
+  else
+    n="$value"
+  fi
+  ((n > whole)) && n="$whole"
+  ((n < 1)) && n=1
+  echo "$n"
+}
+
+w=$(size "$width" "$window_width")
+h=$(size "$height" "$window_height")
+options=(-O -C -D -x "$w" -y "$h" -X "$(((window_width - w) / 2))" -Y "$(((window_height - h) / 2))")
+[[ -n "$border" ]] && options+=(-B "$border")
+
+pane=$(tmux new-pane -t "$window_id" "${options[@]}" -P -F '#{pane_id}' "$@")
+# The command may have exited already, taking the pane with it.
+tmux set-option -p -t "$pane" @modal_name "$name" \; set-option -p -t "$pane" @modal_title "$title" 2>/dev/null || true
+[[ -n "$print" ]] && echo "$pane"
+exit 0

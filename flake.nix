@@ -46,16 +46,14 @@
     {
       darwinConfigurations.macbook-air-m2 = mkSystem "macbook-air-m2" {
         platform = "darwin";
-        profile = "dev";
         system = "aarch64-darwin";
         user = "kazusa";
-        wallpaper = "${inputs.assets}/wallpapers/shinra-kusakabe.jpg";
+        wallpaper = "${inputs.assets}/wallpapers/hood-in-rain.jpg";
 
       };
 
       nixosConfigurations.nixos-desktop-01 = mkSystem "nixos-desktop-01" {
         platform = "linux";
-        profile = "dev";
         system = "x86_64-linux";
         user = "mizuki";
         wallpaper = "${inputs.assets}/wallpapers/duckgirl-darkmode.jpg";

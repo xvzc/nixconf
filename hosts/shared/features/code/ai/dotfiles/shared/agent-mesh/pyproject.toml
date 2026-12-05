@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agent-mesh"
+version = "1.0.0"
+description = "Per-device daemon of agent-mesh: relays agent records and messages over MQTT"
+requires-python = ">=3.11"
+dependencies = ["paho-mqtt>=2.1", "psutil"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+agent-mesh = "agent_mesh.main:main"
+agent-mesh-status = "agent_mesh.status:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_mesh"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]
+pythonpath = ["src"]

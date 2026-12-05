@@ -6,7 +6,6 @@
 host:
 {
   platform,
-  profile,
   system,
   user,
   ...
@@ -18,7 +17,6 @@ let
     inherit (args)
       user
       platform
-      wm
       ;
 
     isDarwin = lib.elem system lib.platforms.darwin;
@@ -31,6 +29,7 @@ let
       modules = [
         inputs.nix-homebrew.darwinModules.nix-homebrew
         inputs.home-manager.darwinModules.home-manager
+        ../modules/macos/system
       ];
     };
 
@@ -38,6 +37,7 @@ let
       builder = nixpkgs.lib.nixosSystem;
       modules = [
         inputs.home-manager.nixosModules.home-manager
+        ../modules/nixos/system
       ];
     };
   };
@@ -53,12 +53,10 @@ platforms.${platform}.builder {
     }
 
     platforms.${platform}.modules
-    ../modules/platforms/${platform}
 
     ./hm.nix
 
     ../config.nix
-    ../profiles/${profile}
     ../hosts/${host}.nix
     (builtins.filter builtins.pathExists [
       ../hosts/hardware-configurations/${host}.nix
@@ -76,10 +74,7 @@ platforms.${platform}.builder {
       };
       home-manager.useGlobalPkgs = true;
       home-manager.useUserPackages = true;
-      home-manager.users.${user} = lib.mkMerge [
-        ../users/${user}.nix
-        { home.enableNixpkgsReleaseCheck = false; }
-      ];
+      home-manager.users.${user}.home.enableNixpkgsReleaseCheck = false;
     }
   ];
 

@@ -27,5 +27,5 @@ result-*
 *.bak
 
 # Claude Code writes type declarations beside a loaded mod
-modules/features/code/ai/dotfiles/mods/*/.claude-plugin/types/
-modules/features/code/ai/dotfiles/mods/*/tsconfig.json
+hosts/shared/features/code/ai/dotfiles/clients/*/mods/*/.claude-plugin/types/
+hosts/shared/features/code/ai/dotfiles/clients/*/mods/*/tsconfig.json
