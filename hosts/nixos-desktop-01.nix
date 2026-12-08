@@ -166,25 +166,96 @@
     # ┃ VIRTUALIZATION ┃
     # ┗━━━━━━━━━━━━━━━━┻━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     {
-
-      # SpoofDPI integration tests on FreeBSD. `ssh freebsd-vm-01` works here
-      # by itself; macbook-air-m2 lists it too, with this address and user.
+      # SpoofDPI integration tests: IPv4, IPv6-only (NAT64) and dual stack.
+      # `ssh <guest>` works here by itself; macbook-air-m2 lists the guests too,
+      # with their vmnet address and user.
       modules.virt.libvirt = {
         enable = true;
-        # libvirt's own default network.
-        bridges = [ "virbr0" ];
-        guests.freebsd-vm-01 = {
-          os = "freebsd";
-          version = "15.1";
-          ip = "10.111.111.10";
-          user = "nezuko";
-          authorizedKeys = [ pub.host.vm-shared.key ];
-          # SpoofDPI's TUN mode uses a separate FIB. sysctl raises the count now,
-          # loader.conf keeps it across reboots (sysrc rejects the dotted name).
-          firstBoot = [
-            "echo 'net.fibs=\"4\"' >> /boot/loader.conf"
-            "sysctl net.fibs=4"
-          ];
+
+        networks = {
+          # Host-only: the host reaches the guests here. No forward, so no
+          # default route for them.
+          vmnet = {
+            bridge = "virbr1";
+            address = "10.111.0.1/24";
+          };
+
+          # IPv4 out, through NAT to the uplink.
+          vmnat = {
+            bridge = "virbr2";
+            forward = "nat";
+            address = "10.111.1.1/24";
+          };
+
+          # IPv6 only, a bare bridge: nixos-vm-01 serves it (RA, DNS64, NAT64).
+          vmnet6.bridge = "virbr3";
+        };
+
+        guests = {
+          # The gateway of vmnet6.
+          nixos-vm-01 = {
+            flake = "nixos-vm-01";
+            cpu = 1;
+            memory = 1;
+            disk = 10;
+            interfaces = [
+              {
+                network = "vmnet";
+                ip = "10.111.0.10";
+              }
+              {
+                network = "vmnat";
+                ip = "10.111.1.10";
+              }
+              { network = "vmnet6"; }
+            ];
+            user = "nezuko";
+            authorizedKeys = [ pub.host.vm-shared.key ];
+          };
+
+          # Linux tests.
+          nixos-vm-02 = {
+            flake = "nixos-vm-02";
+            dependsOn = [ "nixos-vm-01" ];
+            interfaces = [
+              {
+                network = "vmnet";
+                ip = "10.111.0.11";
+              }
+              {
+                network = "vmnat";
+                ip = "10.111.1.11";
+              }
+              { network = "vmnet6"; }
+            ];
+            user = "nezuko";
+            authorizedKeys = [ pub.host.vm-shared.key ];
+          };
+
+          # FreeBSD tests.
+          freebsd-vm-01 = {
+            image = "freebsd-15.1";
+            dependsOn = [ "nixos-vm-01" ];
+            interfaces = [
+              {
+                network = "vmnet";
+                ip = "10.111.0.12";
+              }
+              {
+                network = "vmnat";
+                ip = "10.111.1.12";
+              }
+              { network = "vmnet6"; }
+            ];
+            user = "nezuko";
+            authorizedKeys = [ pub.host.vm-shared.key ];
+            # SpoofDPI's TUN mode uses a separate FIB. sysctl raises the count now,
+            # loader.conf keeps it across reboots (sysrc rejects the dotted name).
+            firstBoot = [
+              "echo 'net.fibs=\"4\"' >> /boot/loader.conf"
+              "sysctl net.fibs=4"
+            ];
+          };
         };
       };
     }

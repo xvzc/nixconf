@@ -1,5 +1,5 @@
-# Builds, per guest: the image, the seed ISO and the domain XML; and the
-# network XML. ./vm-guest.nix applies them.
+# Builds, per guest: the downloaded image and its seed ISO (`image` guests) and
+# the domain XML; and the networks' XML. ./vm-guest.nix applies them.
 {
   config,
   lib,
@@ -8,24 +8,12 @@
 }:
 let
   cfg = config.modules.virt.libvirt;
-  net = cfg.network;
   images = import ./images.nix;
   yaml = pkgs.formats.yaml { };
+  inherit (import ./lib.nix { inherit lib; }) mkUuid mkMac;
 
-  hash = name: builtins.hashString "sha256" name;
-  # Stable per name, so a guest keeps its UUID, MAC and so its address.
-  mkUuid =
-    name:
-    let
-      h = hash name;
-    in
-    "${lib.substring 0 8 h}-${lib.substring 8 4 h}-${lib.substring 12 4 h}-${lib.substring 16 4 h}-${lib.substring 20 12 h}";
-  mkMac =
-    name:
-    let
-      h = hash "mac:${name}";
-    in
-    "52:54:00:${lib.substring 0 2 h}:${lib.substring 2 2 h}:${lib.substring 4 2 h}";
+  # A guest's MAC on a network.
+  macOn = guest: network: mkMac "${guest}:${network}";
 
   # NoCloud seed, read by FreeBSD's nuageinit on the first boot only (the image
   # has a /firstboot marker). A new seed needs a new disk: `vm-guest reinstall`.
@@ -62,18 +50,43 @@ let
   mkGuest =
     name: g:
     let
-      img = images.${g.os}.${g.version}.${g.arch};
+      fromImage = g.image != null;
       disk = "${cfg.stateDir}/${name}.qcow2";
-      seed = mkSeed name g;
+      seed = if fromImage then mkSeed name g else null;
+      cdrom = lib.optionalString fromImage ''
+        <disk type="file" device="cdrom">
+          <driver name="qemu" type="raw"/>
+          <source file="${seed}">
+            <seclabel model="dac" relabel="no"/>
+          </source>
+          <target dev="sda" bus="sata"/>
+          <readonly/>
+        </disk>'';
+      interface = i: ''
+        <interface type="network">
+          <source network="${i.network}"/>
+          <mac address="${macOn name i.network}"/>
+          <model type="virtio"/>
+        </interface>'';
+      # In this order: libvirt gives them PCI slots in it.
+      interfaces = lib.concatMapStringsSep "\n" interface g.interfaces;
     in
     {
       inherit disk seed;
-      inherit (g) ip;
+      inherit (g) flake dependsOn;
+      # How vm-guest creates the disk.
+      source = if fromImage then "image" else "flake";
+      ip = g.sshAddress;
+      # The other fixed addresses, for `vm-guest list`.
+      otherIps = lib.remove g.sshAddress (lib.filter (ip: ip != null) (map (i: i.ip) g.interfaces));
       size = g.disk;
-      mac = mkMac name;
-      image = pkgs.fetchurl { inherit (img) url sha256; };
-      # BIOS boot (the image also has an EFI partition), serial console only.
-      # The seed is in the store: libvirt must not relabel it.
+      # `image`: downloaded here. `flake`: built from this flake by `vm-guest`,
+      # so the host's closure does not hold it.
+      image =
+        if fromImage then pkgs.fetchurl { inherit (images.${g.image}.${g.arch}) url sha256; } else null;
+      # BIOS boot (the FreeBSD image also has an EFI partition, a flake's
+      # `images.qemu` is BIOS only), serial console only. The seed is in the
+      # store: libvirt must not relabel it.
       domain = pkgs.writeText "${name}.xml" ''
         <domain type="kvm">
           <name>${name}</name>
@@ -96,19 +109,8 @@ let
               <source file="${disk}"/>
               <target dev="vda" bus="virtio"/>
             </disk>
-            <disk type="file" device="cdrom">
-              <driver name="qemu" type="raw"/>
-              <source file="${seed}">
-                <seclabel model="dac" relabel="no"/>
-              </source>
-              <target dev="sda" bus="sata"/>
-              <readonly/>
-            </disk>
-            <interface type="network">
-              <source network="${net.name}"/>
-              <mac address="${mkMac name}"/>
-              <model type="virtio"/>
-            </interface>
+            ${cdrom}
+            ${interfaces}
             <serial type="pty"><target port="0"/></serial>
             <console type="pty"><target type="serial" port="0"/></console>
             <rng model="virtio"><backend model="random">/dev/urandom</backend></rng>
@@ -117,34 +119,61 @@ let
       '';
     };
 
-  networkXml = pkgs.writeText "${net.name}.xml" ''
-    <network>
-      <name>${net.name}</name>
-      <uuid>${mkUuid "network:${net.name}"}</uuid>
-      <forward mode="nat"/>
-      <bridge name="${net.bridge}" stp="on" delay="0"/>
-      <ip address="${net.address}" prefix="24">
-        <dhcp>
-          <range start="${net.dhcpRange.start}" end="${net.dhcpRange.end}"/>
-    ${lib.concatStrings (
-      lib.mapAttrsToList (name: g: ''
-        <host mac="${mkMac name}" name="${name}" ip="${g.ip}"/>
-      '') cfg.guests
-    )}    </dhcp>
-      </ip>
-    </network>
-  '';
+  # Guests' fixed addresses on a network: { name, mac, ip } each.
+  reservations =
+    network:
+    lib.concatLists (
+      lib.mapAttrsToList (
+        name: g:
+        map (i: {
+          inherit name;
+          inherit (i) ip;
+          mac = macOn name network;
+        }) (lib.filter (i: i.network == network && i.ip != null) g.interfaces)
+      ) cfg.guests
+    );
+
+  mkNetwork =
+    name: n:
+    let
+      address = lib.splitString "/" n.address;
+      range = lib.splitString "-" n.dhcpRange;
+    in
+    {
+      inherit name;
+      xml = pkgs.writeText "${name}.xml" ''
+        <network>
+          <name>${name}</name>
+          <uuid>${mkUuid "network:${name}"}</uuid>
+          ${lib.optionalString (n.forward != null) ''<forward mode="${n.forward}"/>''}
+          <bridge name="${n.bridge}" stp="on" delay="0"/>
+          ${lib.optionalString (n.address != null) ''
+            <ip address="${lib.head address}" prefix="${lib.last address}">
+              <dhcp>
+                ${lib.optionalString (
+                  n.dhcpRange != null
+                ) ''<range start="${lib.head range}" end="${lib.last range}"/>''}
+                ${lib.concatMapStrings (r: ''
+                  <host mac="${r.mac}" name="${r.name}" ip="${r.ip}"/>
+                '') (reservations name)}
+              </dhcp>
+            </ip>''}
+        </network>
+      '';
+    };
+
+  networks = lib.mapAttrsToList mkNetwork cfg.networks;
 in
 {
   options.modules.virt.libvirt.built = lib.mkOption {
     type = lib.types.raw;
     internal = true;
     readOnly = true;
-    description = "Built network XML and per-guest artifacts, for ./vm-guest.nix.";
+    description = "Built networks' XML ({ name; xml; } each, in definition order) and per-guest artifacts, for ./vm-guest.nix.";
   };
 
   config.modules.virt.libvirt.built = {
-    network = networkXml;
+    inherit networks;
     guests = lib.mapAttrs mkGuest cfg.guests;
   };
 }

@@ -54,7 +54,7 @@
         };
         # libvirt guest on nixos-desktop-01, with the address and user there.
         freebsd-vm-01 = {
-          hostname = "10.111.111.10";
+          hostname = "10.111.0.12";
           user = "nezuko";
           proxyJump = "nixos-desktop-01";
           forwardAgent = true;
