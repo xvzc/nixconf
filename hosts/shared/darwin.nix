@@ -1,3 +1,5 @@
+# Every macOS host: named after the host, its user (ctx.user), and the system
+# preferences (system.defaults and the like).
 {
   lib,
   pkgs,
@@ -5,7 +7,36 @@
   config,
   ...
 }:
-lib.mkIf config.modules.system.preferences.enable {
+{
+  # ┏━━━━━━━━━━━━┓
+  # ┃ NETWORKING ┃
+  # ┗━━━━━━━━━━━━┻━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  # Every name macOS has for the machine is the host's.
+  networking = {
+    hostName = ctx.host;
+    computerName = ctx.host;
+    localHostName = ctx.host;
+    domain = ctx.host;
+  };
+
+  # ┏━━━━━━━┓
+  # ┃ USERS ┃
+  # ┗━━━━━━━┻━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  # The host's user (ctx.user). It already exists on macOS, but nix-darwin needs
+  # it declared to know its home: https://github.com/LnL7/nix-darwin/issues/423
+
+  # The user that user-level settings (system.defaults, homebrew) apply to.
+  system.primaryUser = ctx.user;
+
+  users = {
+    knownUsers = [ ctx.user ];
+    users.${ctx.user} = {
+      uid = 501; # macOS gives the first user 501
+      home = "/Users/${ctx.user}";
+      shell = pkgs.zsh;
+    };
+  };
+
   # ┏━━━━━━━┓
   # ┃ LOGIN ┃
   # ┗━━━━━━━┻━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -249,7 +280,17 @@ lib.mkIf config.modules.system.preferences.enable {
         # space with these shortcuts, so with it Switch to Desktop 1-9 is on
         # as Option+1-9 (skhd's alt-N). Parameters: ASCII code, key code,
         # modifier mask (Option).
-        keyCodes = [ 18 19 20 21 23 22 26 28 25 ];
+        keyCodes = [
+          18
+          19
+          20
+          21
+          23
+          22
+          26
+          28
+          25
+        ];
         amethyst = config.launchd.user.agents ? amethyst && seq <= 9;
       in
       if amethyst then

@@ -1,13 +1,16 @@
 # Development machines: core.nix, the feature modules they use, and the
 # system and home settings that go with them.
 {
+  config,
   lib,
   pkgs,
   ctx,
   inputs,
-  wallpaper,
   ...
 }:
+let
+  inherit (config.modules) wallpaper;
+in
 {
   imports = [
     ./core.nix

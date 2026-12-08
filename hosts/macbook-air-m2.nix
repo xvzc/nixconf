@@ -1,12 +1,14 @@
 {
-  pkgs,
   lib,
   ctx,
+  inputs,
   pub,
   ...
 }:
 {
   imports = [
+    ../modules/wallpaper.nix
+    ./shared/darwin.nix
     ./shared/presets/dev.nix
     ./shared/features/essentials/tailscale
     # A window manager, at most one: ./shared/features/wm/{yabai,
@@ -14,17 +16,11 @@
   ];
 
   config = lib.mkMerge [
+    # ┏━━━━━┓
+    # ┃ SSH ┃
+    # ┗━━━━━┻━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    # The hosts this machine logs into.
     {
-
-      system.defaults.dock = {
-        persistent-others = lib.mkForce [ ];
-        persistent-apps = [
-          "/Applications/Nix Apps/Firefox.app" # shared/features/gui/firefox installs it there
-          "/Users/${ctx.user}/Applications/Home Manager Apps/WezTerm.app"
-          "/Users/${ctx.user}/Applications/Home Manager Apps/Spotify.app"
-        ];
-      };
-
       hm.users.default.programs.ssh.settings = {
         # Reached over Tailscale MagicDNS.
         nixos-desktop-01 = {
@@ -70,9 +66,23 @@
           LogLevel = "ERROR";
         };
       };
-
     }
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    # ┏━━━━━━━━━┓
+    # ┃ DESKTOP ┃
+    # ┗━━━━━━━━━┻━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    {
+      modules.wallpaper = "${inputs.assets}/wallpapers/hood-in-rain.jpg";
+
+      system.defaults.dock = {
+        persistent-others = lib.mkForce [ ];
+        persistent-apps = [
+          "/Applications/Nix Apps/Firefox.app" # shared/features/gui/firefox installs it there
+          "/Users/${ctx.user}/Applications/Home Manager Apps/WezTerm.app"
+          "/Users/${ctx.user}/Applications/Home Manager Apps/Spotify.app"
+        ];
+      };
+    }
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     {
       system.stateVersion = 7;
       hm.users.default.home.stateVersion = "26.05";

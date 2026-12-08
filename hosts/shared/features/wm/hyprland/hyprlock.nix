@@ -7,9 +7,11 @@
       lib,
       pkgs,
       osConfig,
-      wallpaper,
       ...
     }:
+    let
+      inherit (osConfig.modules) wallpaper;
+    in
     {
       programs.hyprlock = {
         enable = true;

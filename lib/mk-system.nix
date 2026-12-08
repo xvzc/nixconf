@@ -5,22 +5,28 @@
 }:
 host:
 {
-  platform,
   system,
   user,
   ...
 }@args:
 let
   inherit (nixpkgs) lib;
-  ctx = {
-    inherit host;
-    inherit (args)
-      user
-      platform
-      ;
 
-    isDarwin = lib.elem system lib.platforms.darwin;
-    isLinux = lib.elem system lib.platforms.linux;
+  isDarwin = lib.elem system lib.platforms.darwin;
+  isLinux = lib.elem system lib.platforms.linux;
+  # "darwin" or "linux", from the system.
+  platform =
+    assert lib.assertMsg (isDarwin || isLinux) "${host}: unsupported system ${system}";
+    if isDarwin then "darwin" else "linux";
+
+  ctx = {
+    inherit
+      host
+      platform
+      isDarwin
+      isLinux
+      ;
+    inherit (args) user;
   };
 
   platforms = {
@@ -29,7 +35,6 @@ let
       modules = [
         inputs.nix-homebrew.darwinModules.nix-homebrew
         inputs.home-manager.darwinModules.home-manager
-        ../modules/macos/system
       ];
     };
 
@@ -37,7 +42,6 @@ let
       builder = nixpkgs.lib.nixosSystem;
       modules = [
         inputs.home-manager.nixosModules.home-manager
-        ../modules/nixos/system
       ];
     };
   };
@@ -64,7 +68,6 @@ platforms.${platform}.builder {
 
     {
       home-manager.extraSpecialArgs = {
-        inherit (args) wallpaper;
         inherit
           ctx
           inputs
@@ -79,7 +82,6 @@ platforms.${platform}.builder {
   ];
 
   specialArgs = {
-    inherit (args) wallpaper;
     inherit
       ctx
       inputs

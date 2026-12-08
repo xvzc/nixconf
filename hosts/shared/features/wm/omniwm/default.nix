@@ -37,7 +37,7 @@ in
   # copy the upgraded file back here.
   #
   # OmniWM needs "Displays have separate Spaces" turned on (spans-displays =
-  # false in modules/macos/system/system-preferences.nix), and Accessibility and
+  # false in hosts/shared/darwin.nix), and Accessibility and
   # Input Monitoring granted on first launch.
   config = {
     environment.systemPackages = [ package ];

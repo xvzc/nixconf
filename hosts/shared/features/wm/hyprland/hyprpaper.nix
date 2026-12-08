@@ -4,9 +4,11 @@
     {
       lib,
       osConfig,
-      wallpaper,
       ...
     }:
+    let
+      inherit (osConfig.modules) wallpaper;
+    in
     {
       services.hyprpaper = {
         enable = true;
