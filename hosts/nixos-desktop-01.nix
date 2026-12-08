@@ -195,8 +195,8 @@
           # The gateway of vmnet6.
           nixos-vm-01 = {
             flake = "nixos-vm-01";
-            cpu = 1;
-            memory = 1;
+            cpu = 2;
+            memory = 2;
             disk = 10;
             interfaces = [
               {

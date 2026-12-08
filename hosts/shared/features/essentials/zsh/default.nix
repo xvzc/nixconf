@@ -91,6 +91,7 @@
       pkgs,
       ctx,
       config,
+      outputs,
       ...
     }:
     let
@@ -104,6 +105,20 @@
           # `compinit -C` keeps using its dump, which misses new completions.
           onChange = "rm -f ${config.home.homeDirectory}/.zcompdump";
         };
+
+        # The flake's NixOS hosts, fixed when this machine is built.
+        ".local/share/zsh/site-functions/_nbs".text = # sh
+          ''
+            #compdef nbs
+
+            # NixOS hosts in the flake, except this machine (plain `nbs` switches it).
+            _nbs() {
+              local -a hosts
+              hosts=(${lib.escapeShellArgs (builtins.attrNames outputs.nixosConfigurations)})
+              hosts=(''${hosts:#$HOST})
+              _describe 'host' hosts
+            }
+          '';
       };
 
       home.packages = [

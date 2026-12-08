@@ -54,6 +54,17 @@
         user = "mizuki";
       };
 
+      # libvirt guests of nixos-desktop-01.
+      nixosConfigurations.nixos-vm-01 = mkSystem "nixos-vm-01" {
+        system = "x86_64-linux";
+        user = "nezuko";
+      };
+
+      nixosConfigurations.nixos-vm-02 = mkSystem "nixos-vm-02" {
+        system = "x86_64-linux";
+        user = "nezuko";
+      };
+
       devShells.aarch64-darwin.neovim-developer =
         let
           pkgs = nixpkgs.legacyPackages.aarch64-darwin;
