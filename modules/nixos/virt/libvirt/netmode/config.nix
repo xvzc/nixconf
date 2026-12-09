@@ -12,7 +12,7 @@ let
     dns4 = "10.111.1.1";
     # IPv6 out (RA, default route), and its resolver: nixos-vm-01's DNS64.
     ipv6 = "vmnet6";
-    dns6 = "2001:db8:64::1";
+    dns6 = "2001:470:24:923::1";
     # NixOS keeps the mode here; FreeBSD in rc.conf (netmode_mode).
     modeFile = "/var/lib/netmode/mode";
   };
