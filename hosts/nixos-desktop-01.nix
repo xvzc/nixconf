@@ -7,6 +7,10 @@
   pub,
   ...
 }:
+let
+  # freebsd-vm-01's netmode.
+  netmodeFreebsd = import ../modules/nixos/virt/libvirt/netmode/freebsd.nix;
+in
 {
   imports = [
     ../modules/wallpaper.nix
@@ -259,27 +263,15 @@
             ];
             # `netmode`, as on nixos-vm-02: IPv4 only (vmnat), IPv6 only
             # (vmnet6, through nixos-vm-01's NAT64) or dual stack.
-            files = import ../modules/nixos/virt/libvirt/netmode/freebsd.nix {
-              inherit lib;
-              guest = "freebsd-vm-01";
-              networks = {
-                mgmt = "vmnet";
-                ipv4 = "vmnat";
-                ipv6 = "vmnet6";
-              };
-              # libvirt's dnsmasq on vmnat, nixos-vm-01's DNS64 on vmnet6.
-              dns4 = "10.111.1.1";
-              dns6 = "2001:db8:64::1";
-            };
+            inherit (netmodeFreebsd) files;
             # SpoofDPI's TUN mode uses a separate FIB. sysctl raises the count now,
             # loader.conf keeps it across reboots (sysrc rejects the dotted name).
             # Then netmode, in its default mode (dual) from now on.
             firstBoot = [
               "echo 'net.fibs=\"4\"' >> /boot/loader.conf"
               "sysctl net.fibs=4"
-              "/usr/local/sbin/netmode setup"
-              "service netmode start"
-            ];
+            ]
+            ++ netmodeFreebsd.firstBoot;
           };
         };
       };

@@ -18,11 +18,13 @@ let
     name: g:
     let
       metaData = yaml.generate "meta-data" { local-hostname = name; };
-      # Network config version 2, in the subset nuageinit reads: each NIC on a
-      # network with an address, matched by MAC. A fixed address on a network
-      # without forward is set statically: DHCP there could still bring a
-      # default route or DNS, and nuageinit cannot refuse them. A bare
-      # bridge's NIC is left to the guest.
+      # Network config version 2, in the subset nuageinit reads: each NIC,
+      # matched by MAC, is named after its network (rc.conf
+      # ifconfig_<vtnetN>_name, so later rc.conf keys use the new name). On a
+      # network with an address, it is also configured: a fixed address on a
+      # network without forward is set statically, as DHCP there could still
+      # bring a default route or DNS, and nuageinit cannot refuse them. A bare
+      # bridge's NIC is only named, and otherwise left to the guest.
       ethernet =
         i:
         let
@@ -30,18 +32,17 @@ let
         in
         {
           match.macaddress = macOn name i.network;
+          set-name = i.network;
         }
         // (
-          if network.forward == null && i.ip != null then
+          if network.address == null then
+            { }
+          else if network.forward == null && i.ip != null then
             { addresses = [ "${i.ip}/${lib.last (lib.splitString "/" network.address)}" ]; }
           else
             { dhcp4 = true; }
         );
-      ethernets = lib.listToAttrs (
-        map (i: lib.nameValuePair i.network (ethernet i)) (
-          lib.filter (i: cfg.networks.${i.network}.address != null) g.interfaces
-        )
-      );
+      ethernets = lib.listToAttrs (map (i: lib.nameValuePair i.network (ethernet i)) g.interfaces);
       networkConfig = yaml.generate "network-config" {
         version = 2;
         inherit ethernets;

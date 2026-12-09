@@ -113,7 +113,7 @@ let
         };
         interfaces = lib.mkOption {
           type = lib.types.listOf interfaceType;
-          description = "Network interfaces, in this order (libvirt gives them PCI slots in it). Each one's MAC comes from the guest's and the network's name.";
+          description = "Network interfaces, in this order (libvirt gives them PCI slots in it). Each one's MAC comes from the guest's and the network's name. An `image` guest's seed names each one after its network.";
         };
         sshAddress = lib.mkOption {
           type = lib.types.str;
