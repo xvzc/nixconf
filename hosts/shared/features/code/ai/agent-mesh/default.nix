@@ -1,10 +1,15 @@
 # agent-mesh: shares agent sessions' state (busy/idle/waiting) and messages
-# between devices. The Claude Code mod writes this device's agents as files; the
-# daemon (dotfiles/shared/agent-mesh, protocol v1) relays them through the MQTT broker
-# on the router and writes the other devices' records beside them, in
-# ~/.cache/agent-mesh/.
+# between devices. The Claude Code plugin (./plugins/claude) writes this
+# device's agents as files; the daemon (./daemon, protocol v1 in PROTOCOL.md)
+# relays them through the MQTT broker on the router and writes the other
+# devices' records beside them, in ~/.cache/agent-mesh/.
 #
-# The broker (mosquitto on OpenWrt, reached over Tailscale) is set up by hand.
+# The broker (mosquitto on OpenWrt, reached over Tailscale) is set up by hand:
+# mosquitto listens on localhost:1883, and Tailscale Serve exposes it to the
+# tailnet. If daemons log "could not connect to the broker" while the router is
+# up, check `tailscale serve status` on the router, and if it is empty, run:
+#
+#   tailscale serve --bg --tcp 1883 tcp://localhost:1883
 {
   ctx,
   lib,
@@ -23,7 +28,7 @@ in
         AGENT_MESH_DIR = "${config.xdg.cacheHome}/agent-mesh";
       };
 
-      daemon = pkgs.callPackage ./agent-mesh-daemon.nix { };
+      daemon = pkgs.callPackage ./daemon/package.nix { };
     in
     lib.mkMerge [
       {
@@ -38,9 +43,14 @@ in
           '')
         ];
 
-        # The mod reads these from the session's environment.
+        # The plugin reads these from the session's environment.
         programs.claude-code.settings.env = {
-          CLAUDE_CODE_PLUGIN_DIRS = "${./dotfiles/clients/claude/mods/agent-mesh}";
+          CLAUDE_CODE_PLUGIN_DIRS = "${
+            builtins.path {
+              path = ./plugins/claude;
+              name = "agent-mesh";
+            }
+          }";
           inherit (env) AGENT_MESH_DEVICE AGENT_MESH_DIR;
         };
       }

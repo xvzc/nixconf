@@ -1,5 +1,5 @@
-# The agent-mesh daemon (dotfiles/shared/agent-mesh), built from nixpkgs' Python set.
-# The unit tests run in the check phase; PROTOCOL.md is left out of the source
+# The agent-mesh daemon (this directory), built from nixpkgs' Python set.
+# The unit tests run in the check phase; PROTOCOL.md sits outside it, in ../,
 # so editing it does not rebuild the package.
 { lib, python3Packages }:
 python3Packages.buildPythonApplication {
@@ -8,11 +8,11 @@ python3Packages.buildPythonApplication {
   pyproject = true;
 
   src = lib.fileset.toSource {
-    root = ./dotfiles/shared/agent-mesh;
+    root = ./.;
     fileset = lib.fileset.unions [
-      ./dotfiles/shared/agent-mesh/pyproject.toml
-      ./dotfiles/shared/agent-mesh/src
-      ./dotfiles/shared/agent-mesh/tests
+      ./pyproject.toml
+      ./src
+      ./tests
     ];
   };
 

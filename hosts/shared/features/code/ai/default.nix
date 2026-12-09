@@ -4,7 +4,7 @@
     ./claude.nix
     ./herdr.nix
     ./opencode.nix
-    ./agent-mesh.nix
+    ./agent-mesh
     ./pi.nix
   ];
 
