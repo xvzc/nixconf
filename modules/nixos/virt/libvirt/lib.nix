@@ -2,7 +2,7 @@
 let
   hash = name: builtins.hashString "sha256" name;
 in
-{
+rec {
   # Stable per name, so a guest keeps its UUID, MAC and so its address.
   mkUuid =
     name:
@@ -16,4 +16,7 @@ in
       h = hash "mac:${name}";
     in
     "52:54:00:${lib.substring 0 2 h}:${lib.substring 2 2 h}:${lib.substring 4 2 h}";
+
+  # A guest's MAC on a network.
+  macOn = guest: network: mkMac "${guest}:${network}";
 }

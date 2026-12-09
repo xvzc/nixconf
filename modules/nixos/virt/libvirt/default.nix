@@ -56,7 +56,21 @@ let
       ip = lib.mkOption {
         type = with lib.types; nullOr str;
         default = null;
-        description = "Fixed address, assigned by the network's DHCP. Only on a network with an `address`.";
+        description = "Fixed address, assigned by the network's DHCP. Only on a network with an `address`. An `image` guest sets it statically on a network without `forward` instead, so that network gives it neither a default route nor DNS.";
+      };
+    };
+  };
+
+  fileType = lib.types.submodule {
+    options = {
+      content = lib.mkOption {
+        type = lib.types.str;
+        description = "The file's content.";
+      };
+      permissions = lib.mkOption {
+        type = lib.types.strMatching "0[0-7]{3}";
+        default = "0644";
+        description = "The file's mode, in octal. The owner is root.";
       };
     };
   };
@@ -140,6 +154,14 @@ let
           default = [ ];
           description = "`image` guests: shell commands the seed runs once, at the end of the first boot.";
         };
+        files = lib.mkOption {
+          type = lib.types.attrsOf fileType;
+          default = { };
+          example = {
+            "/usr/local/etc/motd.local".content = "Hello\n";
+          };
+          description = "`image` guests: files the seed writes on the first boot, by absolute path, after `packages` are installed and before `firstBoot` runs. Their directory must exist by then: the seed creates none.";
+        };
       };
     }
   );
@@ -210,8 +232,8 @@ in
             message = "${opt}.dependsOn: no such guests: ${toString unknown}.";
           }
           {
-            assertion = g.flake == null || (g.firstBoot == [ ] && g.packages == [ ]);
-            message = "${opt}: firstBoot and packages go in an image's seed; configure a flake guest in its host file.";
+            assertion = g.flake == null || (g.firstBoot == [ ] && g.packages == [ ] && g.files == { });
+            message = "${opt}: firstBoot, packages and files go in an image's seed; configure a flake guest in its host file.";
           }
         ]
       ) cfg.guests

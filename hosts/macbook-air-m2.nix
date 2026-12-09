@@ -5,6 +5,21 @@
   pub,
   ...
 }:
+let
+  # A libvirt guest on nixos-desktop-01, reached through it, as the user there.
+  vmGuest = hostname: {
+    inherit hostname;
+    user = "nezuko";
+    proxyJump = "nixos-desktop-01";
+    forwardAgent = true;
+    identitiesOnly = true;
+    identityFile = pub.host.vm-shared.file;
+    # `vm-guest reinstall` makes a new host key: never remember one.
+    StrictHostKeyChecking = "no";
+    UserKnownHostsFile = "/dev/null";
+    LogLevel = "ERROR";
+  };
+in
 {
   imports = [
     ../modules/wallpaper.nix
@@ -52,19 +67,10 @@
           identityFile = pub.host.router.file;
           StrictHostKeyChecking = "no";
         };
-        # libvirt guest on nixos-desktop-01, with the address and user there.
-        freebsd-vm-01 = {
-          hostname = "10.111.0.12";
-          user = "nezuko";
-          proxyJump = "nixos-desktop-01";
-          forwardAgent = true;
-          identitiesOnly = true;
-          identityFile = pub.host.vm-shared.file;
-          # `vm-guest reinstall` makes a new host key: never remember one.
-          StrictHostKeyChecking = "no";
-          UserKnownHostsFile = "/dev/null";
-          LogLevel = "ERROR";
-        };
+        # libvirt guests on nixos-desktop-01, by their vmnet address.
+        nixos-vm-01 = vmGuest "10.111.0.10";
+        nixos-vm-02 = vmGuest "10.111.0.11";
+        freebsd-vm-01 = vmGuest "10.111.0.12";
       };
     }
     # ┏━━━━━━━━━┓

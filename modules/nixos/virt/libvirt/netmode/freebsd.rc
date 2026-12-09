@@ -1,0 +1,28 @@
+#!/bin/sh
+# shellcheck disable=SC2034 # rc.subr reads name, desc, rcvar and the *_cmd.
+#
+# Applies the persisted netmode at boot: netmode_mode, dual by default.
+
+# PROVIDE: netmode
+# REQUIRE: NETWORKING
+
+# shellcheck source=/dev/null
+. /etc/rc.subr
+
+name="netmode"
+desc="Apply the persisted netmode"
+rcvar="netmode_enable"
+start_cmd="netmode_start"
+stop_cmd=":"
+
+# In the background, logged to syslog: netmode waits up to minutes for the
+# default routes, and the boot must neither wait for it nor fail with it.
+netmode_start()
+{
+	daemon -S -T netmode /usr/local/sbin/netmode "$netmode_mode"
+}
+
+load_rc_config $name
+: "${netmode_enable:=NO}"
+: "${netmode_mode:=dual}"
+run_rc_command "$1"

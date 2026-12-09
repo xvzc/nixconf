@@ -10,10 +10,7 @@ let
   cfg = config.modules.virt.libvirt;
   images = import ./images.nix;
   yaml = pkgs.formats.yaml { };
-  inherit (import ./lib.nix { inherit lib; }) mkUuid mkMac;
-
-  # A guest's MAC on a network.
-  macOn = guest: network: mkMac "${guest}:${network}";
+  inherit (import ./lib.nix { inherit lib; }) mkUuid macOn;
 
   # NoCloud seed, read by FreeBSD's nuageinit on the first boot only (the image
   # has a /firstboot marker). A new seed needs a new disk: `vm-guest reinstall`.
@@ -21,6 +18,34 @@ let
     name: g:
     let
       metaData = yaml.generate "meta-data" { local-hostname = name; };
+      # Network config version 2, in the subset nuageinit reads: each NIC on a
+      # network with an address, matched by MAC. A fixed address on a network
+      # without forward is set statically: DHCP there could still bring a
+      # default route or DNS, and nuageinit cannot refuse them. A bare
+      # bridge's NIC is left to the guest.
+      ethernet =
+        i:
+        let
+          network = cfg.networks.${i.network};
+        in
+        {
+          match.macaddress = macOn name i.network;
+        }
+        // (
+          if network.forward == null && i.ip != null then
+            { addresses = [ "${i.ip}/${lib.last (lib.splitString "/" network.address)}" ]; }
+          else
+            { dhcp4 = true; }
+        );
+      ethernets = lib.listToAttrs (
+        map (i: lib.nameValuePair i.network (ethernet i)) (
+          lib.filter (i: cfg.networks.${i.network}.address != null) g.interfaces
+        )
+      );
+      networkConfig = yaml.generate "network-config" {
+        version = 2;
+        inherit ethernets;
+      };
       userData = yaml.generate "user-data" {
         hostname = name;
         ssh_pwauth = false;
@@ -38,11 +63,19 @@ let
           }
         ];
         runcmd = g.firstBoot;
+        # Deferred: written after the packages are installed, so into the
+        # directories they create too (nuageinit creates none).
+        write_files = lib.mapAttrsToList (path: f: {
+          inherit path;
+          inherit (f) content permissions;
+          defer = true;
+        }) g.files;
       };
     in
     pkgs.runCommand "${name}-seed.iso" { nativeBuildInputs = [ pkgs.xorriso ]; } ''
       mkdir cidata
       cp ${metaData} cidata/meta-data
+      ${lib.optionalString (ethernets != { }) "cp ${networkConfig} cidata/network-config"}
       { echo '#cloud-config'; cat ${userData}; } > cidata/user-data
       xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output $out cidata
     '';
