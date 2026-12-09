@@ -121,18 +121,23 @@ else
 		&& sudo nixos-rebuild switch --store-path "$$SYSTEM" --no-reexec
 endif
 
-# Builds the agents bundle without activating anything and prints its directory: the
-# deployed agents plus opencode_agents.json and system.md.
-AGENTS_ATTR := config.home-manager.users.$(USER).home.file.".claude/agents".source.bundle
+# Builds the agents bundle for the agent pressure test and prints its directory: the
+# deployed Claude Code agents as `<agent>.md` and claude_agents.json, plus system.md.
+AGENTS_EXPR = let \
+  flake = builtins.getFlake (toString ./.); \
+  host = flake.$(1).$(HOST); \
+  in import (flake.outPath + "/.agents/agent-pressure-test/bundle.nix") { \
+    inherit (host) pkgs; \
+    agents = host.config.home-manager.users.$(USER).home.file.".claude/agents".source; \
+  }
 
 agents:
 ifeq ($(UNAME), Darwin)
-	@nix build '.#darwinConfigurations.$(HOST).$(AGENTS_ATTR)' --no-link --print-out-paths \
-		--no-update-lock-file
+	@nix build --impure --expr '$(call AGENTS_EXPR,darwinConfigurations)' --no-link \
+		--print-out-paths
 else
-	@NIXPKGS_ALLOW_UNSUPPORTED_SYSTEM=1 nix build \
-		'.#nixosConfigurations.$(HOST).$(AGENTS_ATTR)' --no-link --print-out-paths \
-		--no-update-lock-file
+	@NIXPKGS_ALLOW_UNSUPPORTED_SYSTEM=1 nix build --impure \
+		--expr '$(call AGENTS_EXPR,nixosConfigurations)' --no-link --print-out-paths
 endif
 
 # Builds the rendered skills without activating them and prints their directory.

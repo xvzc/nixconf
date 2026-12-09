@@ -7,7 +7,6 @@ from .. import AptError
 
 TOOL_KINDS = {
     "bash": "shell",
-    "shell": "shell",
     "read": "read",
     "edit": "edit",
     "multiedit": "edit",
@@ -19,7 +18,6 @@ TOOL_KINDS = {
     "websearch": "websearch",
     "task": "subagent",
     "agent": "subagent",
-    "subagent": "subagent",
 }
 
 # A tool refused by a permission rule or an approval prompt nobody can answer, as
@@ -62,9 +60,6 @@ def failure_status(error_text):
 @dataclasses.dataclass
 class Job:
     cmd: list
-    env: dict = dataclasses.field(default_factory=dict)
-    env_from: dict = dataclasses.field(default_factory=dict)
-    stdin_file: str = ""
 
 
 @dataclasses.dataclass
@@ -80,7 +75,6 @@ class RunSpec:
     model: str
     cwd: str
     cfg_dir: str
-    config_dir: str  # empty OPENCODE_CONFIG_DIR shared by the batch
     dry_run: bool
 
 
@@ -97,10 +91,6 @@ class Adapter:
 
     def preflight(self):
         """Raises AptError when something a run needs is missing."""
-
-    def cli_version(self):
-        """The CLI version captured once per batch, or None if the log carries it."""
-        return None
 
     def build_job(self, spec):
         """Returns a Job, or a Skip when the run needs a token this CLI cannot express."""
@@ -145,9 +135,8 @@ def read_events(log_path):
 
 def adapter_class(cli):
     from .claude import ClaudeAdapter
-    from .opencode import OpencodeAdapter
 
-    cls = {"claude": ClaudeAdapter, "opencode": OpencodeAdapter}.get(cli)
+    cls = {"claude": ClaudeAdapter}.get(cli)
     if cls is None:
         raise AptError(f"unknown cli {cli!r}")
     return cls

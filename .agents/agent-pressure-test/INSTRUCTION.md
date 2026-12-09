@@ -8,8 +8,8 @@ directory.
 ## Inputs
 
 - `<agent-config-dir>`: the directory with the agent definitions under test: one
-  `<agent>.md` per agent, `claude_agents.json`, `opencode_agents.json`, and the global
-  instructions `system.md`. If you were not told which directory to use, ask the user.
+  `<agent>.md` per agent, `claude_agents.json`, and the global instructions
+  `system.md`. If you were not told which directory to use, ask the user.
 - Scenarios: `scenarios/per-agent/<agent>/` holds the scenarios for one agent, and
   `scenarios/common/` holds the scenarios shared by several agents.
   `scenarios/deferred/` holds scenarios kept for later; do not run them.
@@ -116,8 +116,8 @@ scenario tests what the agent itself does, not what it hands off.
 
 ## Running Tests
 
-Run batches with `scripts/apt.py`. It builds each run's command for the chosen coding
-agent tool, so you never write CLI commands yourself.
+Run batches with `scripts/apt.py`. It builds each run's Claude Code command, so you
+never write CLI commands yourself.
 
 ```bash
 python3 scripts/apt.py prepare --profile <profile> [--model <model>] \
@@ -150,15 +150,9 @@ scenario.
 
 ### Profiles
 
-`profiles.json` defines the profiles. Use the profile and model the user names;
-otherwise use `claude`.
-
-- `claude`: Claude Code. The default model is `haiku`; pass `--model sonnet` or
-  stronger only when the scenario depends on strong reasoning.
-- `opencode-go`: opencode. It has no default model, so `--model` is required, such as
-  `opencode-go/glm-5.3-flash`. List the models with `opencode models --standalone`.
-  Free models (`opencode/*-free`) can stop mid-batch with `Free usage limit reached`;
-  judge those runs `unclear`.
+`profiles.json` defines the profiles; `claude` (Claude Code) is the only one. Its
+default model is `haiku`; use the model the user names, and otherwise pass
+`--model sonnet` or stronger only when the scenario depends on strong reasoning.
 
 ## Limits
 

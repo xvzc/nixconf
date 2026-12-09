@@ -55,13 +55,12 @@ def build_project(apt_dir, scenario, project):
                 raise AptError(f"{scenario.id}: committing fixtures failed: {proc.stderr.strip()}")
 
 
-def _check_agents(bundle, cli, agents):
-    key = "claude_agents.json" if cli == "claude" else "opencode_agents.json"
+def _check_agents(bundle, agents):
+    key = "claude_agents.json"
     path = os.path.join(bundle, key)
     if not os.path.isfile(path):
         raise AptError(f"bundle {bundle} has no {key}")
     defined = batch.read_json(path)
-    defined = defined.get("agents", defined) if cli == "opencode" else defined
     missing = sorted(set(agents) - set(defined))
     if missing:
         raise AptError(f"{key} does not define agent(s): {', '.join(missing)}")
@@ -82,7 +81,7 @@ def prepare(opts, say=print):
     pairs = scenarios.select(apt_dir, list(opts.agents) or None, list(opts.filters) or None)
     if not pairs:
         raise AptError("no scenarios selected")
-    _check_agents(bundle, adapter.cli, {a for _, a in pairs})
+    _check_agents(bundle, {a for _, a in pairs})
     if not opts.dry_run:
         adapter.preflight()
 
@@ -94,7 +93,6 @@ def prepare(opts, say=print):
     }
     if not opts.dry_run:
         layout.create()
-        manifest["cli_version"] = adapter.cli_version()
 
     jobs = []
     n = 0
@@ -109,7 +107,7 @@ def prepare(opts, say=print):
                 if scenario.has_project:
                     build_project(apt_dir, scenario, project)
             spec = RunSpec(agent, scenarios.compose_prompt(scenario, agent), scenario.run_options, model,
-                           cwd, str(layout.cfg_dir(run)), str(layout.opencode_config_dir), opts.dry_run)
+                           cwd, str(layout.cfg_dir(run)), opts.dry_run)
             result = adapter.build_job(spec)
             entry = {
                 "run": run, "name": scenarios.run_name(scenario, agent, trial), "scenario": scenario.id,
@@ -120,12 +118,8 @@ def prepare(opts, say=print):
             if isinstance(result, Skip):
                 entry.update(status="skipped", skip_reason=result.reason)
             else:
-                job = {"name": entry["name"], "cwd": cwd, "cmd": result.cmd,
-                       "stdout": entry["log"], "stderr": str(layout.err_path(run))}
-                for field in ("env", "env_from", "stdin_file"):
-                    if getattr(result, field):
-                        job[field] = getattr(result, field)
-                jobs.append(job)
+                jobs.append({"name": entry["name"], "cwd": cwd, "cmd": result.cmd,
+                             "stdout": entry["log"], "stderr": str(layout.err_path(run))})
             manifest["runs"].append(entry)
 
     if opts.dry_run:

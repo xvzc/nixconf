@@ -1,4 +1,4 @@
-# Renders every skill in ../dotfiles/shared/skills into a directory of `<name>/` skill
+# Renders every skill in ../dotfiles/skills into a directory of `<name>/` skill
 # directories.
 #   mkSkills { inherit lib pkgs; } {
 #     embed = { ... };               # optional; fills <embed:%key%/> placeholders
@@ -9,7 +9,7 @@
 #   }
 # An override for a skill with no directory, and any other attribute, is an error.
 #
-# Each skill is read from ../dotfiles/shared/skills/<name>/SKILL.md, in the format
+# Each skill is read from ../dotfiles/skills/<name>/SKILL.md, in the format
 # render-markdown.nix describes, with `name` equal to `<name>`. A skill directory without
 # SKILL.md is an error, and so is an embed key that no enabled skill uses. Embeds are
 # expanded in SKILL.md only; the skill's other files are copied unchanged.
@@ -21,7 +21,7 @@
 let
   md = import ./render-markdown.nix { inherit lib; };
 
-  skillsDir = ../dotfiles/shared/skills;
+  skillsDir = ../dotfiles/skills;
 
   allowedAttrs = [
     "enable"

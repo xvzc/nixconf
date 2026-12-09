@@ -20,7 +20,6 @@ class Layout:
         self.work = self.batch_dir / "work"
         self.logs = self.batch_dir / "logs"
         self.private = self.root / "_private" / name
-        self.opencode_config_dir = self.private / "opencode-config"
         self.jobs_file = self.private / "jobs.jsonl"
         self.manifest_file = self.private / "manifest.json"
         self.exits_file = self.private / "exits.json"

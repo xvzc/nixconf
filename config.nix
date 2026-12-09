@@ -60,6 +60,7 @@ in
         config.allowUnfree = true;
       };
 
+      mermaid-ascii = final.callPackage ./pkgs/mermaid-ascii.nix { };
       nanum-square-neo = final.callPackage ./pkgs/nanum-square-neo.nix { };
       spoofdpi = final.callPackage ./pkgs/spoofdpi.nix { };
     })

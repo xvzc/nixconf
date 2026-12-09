@@ -1,16 +1,22 @@
 # Shared helpers for Markdown files with YAML frontmatter, used by mk-agents.nix and
 # mk-skills.nix.
 #
-# A source file starts with a `---` frontmatter block of one-line `key: value` fields,
-# each value plain or double-quoted (JSON), with at least `name` and `description`;
-# structured fields belong in the caller's `frontmatter`. The body follows the closing `---`.
+# A source file starts with a `---` frontmatter block in the YAML subset that
+# from-frontmatter.nix describes, with at least `name` and `description`. The body
+# follows the closing `---`. The rendered frontmatter writes each string on one line,
+# and nested mappings and sequences as indented blocks.
 # Each <embed:%key%/> in the body is replaced by embed.<key> without its trailing
-# newlines; a placeholder whose key is not in embed is an error.
+# newlines; a placeholder whose key is not in embed is an error. An optional
+# placeholder, <embed:%key%?/>, is replaced by nothing when embed has no key or its
+# value is empty; when it is alone on its line, that line goes too, with the blank
+# line after it.
 #
 # `label` prefixes error messages, such as "mkAgents: agent 'lead'", and `file` names
 # the source file in them.
 { lib }:
 let
+  fromFrontmatter = import ./from-frontmatter.nix { inherit lib; };
+
   # Frontmatter strings are folded to one line.
   fold = s: builtins.replaceStrings [ "\n" ] [ " " ] (lib.trim s);
 
@@ -24,7 +30,7 @@ let
       if
         builtins.match "[A-Za-z][A-Za-z0-9 ,.()/_-]*" v != null
         && builtins.match ".* " v == null
-        && !(builtins.elem v [
+        && !(builtins.elem (lib.toLower v) [
           "true"
           "false"
           "null"
@@ -38,7 +44,10 @@ let
       else
         builtins.toJSON v
     else
-      builtins.toJSON v;
+      builtins.toJSON (foldAll v);
+
+  # Whether a value is written as an indented block rather than a scalar.
+  isBlock = v: (builtins.isAttrs v && v != { }) || (builtins.isList v && v != [ ]);
 
   # Lines for a value, with nested blocks indented by two spaces under `ind`.
   render =
@@ -46,17 +55,13 @@ let
     if builtins.isAttrs v then
       lib.concatLists (
         lib.mapAttrsToList (
-          k: x:
-          if builtins.isAttrs x || builtins.isList x then
-            [ "${ind}${k}:" ] ++ render "${ind}  " x
-          else
-            [ "${ind}${k}: ${scalar x}" ]
+          k: x: if isBlock x then [ "${ind}${k}:" ] ++ render "${ind}  " x else [ "${ind}${k}: ${scalar x}" ]
         ) v
       )
     else
       lib.concatMap (
         x:
-        if builtins.isAttrs x then
+        if builtins.isAttrs x && isBlock x then
           let
             ls = render "${ind}  " x;
             first = lib.removePrefix "${ind}  " (builtins.head ls);
@@ -86,59 +91,39 @@ let
     in
     if m == null then "" else builtins.head m;
 
-  # The file split into { front; body; }, where body starts after the closing `---`.
-  parse =
-    label: file: text:
-    let
-      all = lib.splitString "\n" text;
-      # Index of the closing `---`, the first one after the opening line.
-      close = lib.findFirst (i: builtins.elemAt all i == "---") null (lib.range 1 (lib.length all - 1));
-      m =
-        if all == [ ] || builtins.head all != "---" || close == null then
-          null
-        else
-          [
-            (lib.concatStringsSep "\n" (lib.sublist 1 (close - 1) all))
-            (lib.concatStringsSep "\n" (lib.drop (close + 1) all))
-          ];
-      field =
-        line:
-        let
-          kv = builtins.match "([A-Za-z][A-Za-z0-9_-]*): (.+)" line;
-          raw = builtins.elemAt kv 1;
-        in
-        if kv == null then
-          throw "${label} ${file} frontmatter line is not a one-line `key: value`: ${line}"
-        else
-          {
-            name = builtins.head kv;
-            value = if lib.hasPrefix "\"" raw then builtins.fromJSON raw else raw;
-          };
-      lines = builtins.filter (l: l != "") (lib.splitString "\n" (builtins.head m));
-      pairs = map field lines;
-      keys = map (p: p.name) pairs;
-    in
-    if m == null then
-      throw "${label} ${file} must start with a `---` frontmatter block"
-    else if lib.length (lib.unique keys) != lib.length keys then
-      throw "${label} ${file} frontmatter repeats a key"
-    else
-      {
-        front = builtins.listToAttrs pairs;
-        body = builtins.elemAt m 1;
-      };
+  # Captures the key and, for an optional placeholder, "?".
+  embedPattern = "<embed:%([A-Za-z0-9_]+)%(\\?)?/>";
 
-  embedPattern = "<embed:%([A-Za-z0-9_]+)%/>";
-
-  # Keys of the <embed:%key%/> placeholders in a body.
+  # Keys of the <embed:%key%/> and <embed:%key%?/> placeholders in a body.
   embedKeys =
     body: map builtins.head (builtins.filter builtins.isList (builtins.split embedPattern body));
 
   expand =
     label: body: embed:
     let
-      parts = builtins.split embedPattern body;
-      undefined = builtins.filter (k: !(embed ? ${k})) (lib.unique (embedKeys body));
+      # Each placeholder as [ key "?" ] or [ key null ].
+      placeholders = builtins.filter builtins.isList (builtins.split embedPattern body);
+      isOptional = p: builtins.elemAt p 1 != null;
+      undefined = lib.unique (
+        map builtins.head (
+          builtins.filter (p: !isOptional p && !(embed ? ${builtins.head p})) placeholders
+        )
+      );
+      valueOf = p: trimNewlines (embed.${builtins.head p} or "");
+
+      # An optional placeholder with nothing to insert, alone on its line.
+      isEmptyLine =
+        line:
+        let
+          m = builtins.match embedPattern line;
+        in
+        m != null && isOptional m && valueOf m == "";
+      lines = lib.splitString "\n" body;
+      at = builtins.elemAt lines;
+      isDropped = i: isEmptyLine (at i) || (i > 0 && at i == "" && isEmptyLine (at (i - 1)));
+      kept = lib.concatStringsSep "\n" (
+        map at (builtins.filter (i: !isDropped i) (lib.range 0 (lib.length lines - 1)))
+      );
     in
     if undefined != [ ] then
       throw (
@@ -147,7 +132,7 @@ let
       )
     else
       lib.concatStrings (
-        map (p: if builtins.isList p then trimNewlines embed.${builtins.head p} else p) parts
+        map (p: if builtins.isList p then valueOf p else p) (builtins.split embedPattern kept)
       );
 in
 {
@@ -198,7 +183,7 @@ in
       embed ? { },
     }:
     let
-      parsed = parse label file source;
+      parsed = fromFrontmatter label file source;
       own = parsed.front;
       front = own // frontmatter;
       expanded = expand label parsed.body embed;

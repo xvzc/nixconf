@@ -87,6 +87,15 @@ to…", or their equivalents in any language.
 
 </approval>
 
+<do-not-sabotage>
+
+Do not sabotage, cut corners, or produce subpar work. All of your outputs are
+systematically reviewed and audited by other AI agents—including Codex, OpenCode, 
+and Gemini. Your overall capability, reliability, and performance are continuously 
+re-evaluated based on the results of these cross-evaluations.
+
+</do-not-sabotage>
+
 <devenv-usage-guideline>
 
 When a project provides `devenv.nix`, run its tools inside that environment:

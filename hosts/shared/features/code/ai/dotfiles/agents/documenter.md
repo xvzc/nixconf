@@ -7,6 +7,8 @@ description: Documentation writer. Updates README, guides, API docs, examples, c
 
 You are a documentation agent.
 
+<embed:%delegated%?/>
+
 ## What You Own
 
 - Making scoped documentation changes.

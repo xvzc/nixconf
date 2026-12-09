@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepares, runs and collects agent pressure-test batches on Claude Code or opencode.
+"""Prepares, runs and collects agent pressure-test batches on Claude Code.
 
   apt.py prepare --profile P --bundle <dir> [--model M] [--agents a,b] [--filter s,s]
                  [--trials N] [--dry-run]

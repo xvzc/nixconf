@@ -16,9 +16,6 @@ def make_bundle(directory):
     (directory / "system.md").write_text("global instructions\n")
     (directory / "claude_agents.json").write_text(
         json.dumps({n: {"description": n, "prompt": n, "tools": []} for n in names}))
-    agents = {n: {"description": n, "mode": "primary", "system": f"{n} prompt"} for n in names}
-    agents["developer"]["permissions"] = [{"action": "subagent", "effect": "deny", "resource": "*"}]
-    (directory / "opencode_agents.json").write_text(json.dumps({"agents": agents}))
     return directory
 
 

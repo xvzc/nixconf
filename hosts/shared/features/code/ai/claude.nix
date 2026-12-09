@@ -25,16 +25,51 @@ let
     };
   };
   agents = mkAgents {
+    # `<name>.md` per agent, and claude_agents.json, the same agents in the format of
+    # `claude --agents`, each agent's `def`.
+    artifact =
+      docs:
+      lib.mapAttrs' (name: d: lib.nameValuePair "${name}.md" d.text) docs
+      // {
+        "claude_agents.json" = builtins.toJSON (lib.mapAttrs (_: d: d.def) docs);
+      };
     embed = {
+      # Tags list what each model is good at, strongest first.
       modelList = mkModelList [
         {
           id = "claude-fable-5-1";
+          tags = ''
+            reasoning, architecture, long-horizon, complex, investigation, review
+          '';
           explicitOnly = true;
         }
-        { id = "claude-opus-5-5"; }
-        { id = "claude-sonnet-5-5"; }
-        { id = "claude-haiku-5-5"; }
+        {
+          id = "claude-opus-5-5";
+          tags = ''
+            reasoning, architecture, orchestration, review, debugging, coding,
+            investigation, long-horizon
+          '';
+        }
+        {
+          id = "claude-sonnet-5-5";
+          tags = ''
+            coding, debugging, codebase, investigation, implementation, review,
+            tool-use
+          '';
+        }
+        {
+          id = "claude-haiku-5-5";
+          tags = ''
+            straightforward, mechanical, repetitive, lookup, classification,
+            codebase, tool-use
+          '';
+        }
       ];
+      # For the agents that only run as subagents, at <embed:%delegated%?/>.
+      delegated = ''
+        You are running as a subagent. The brief is your assignment and its approval,
+        within its stated scope and authority.
+      '';
     };
     overrides = {
       architect.frontmatter.tools = "Read, Grep, Glob, WebSearch, WebFetch";
@@ -158,7 +193,7 @@ in
         source = agents;
       };
 
-      home.file.".claude/CLAUDE.md".source = ./dotfiles/shared/system.md;
+      home.file.".claude/CLAUDE.md".source = ./dotfiles/system.md;
 
       home.file.".claude/keybindings.json".text = builtins.toJSON {
         "$schema" = "https://www.schemastore.org/claude-code-keybindings.json";
