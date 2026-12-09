@@ -49,6 +49,9 @@
             bash-language-server
             shellcheck
             shfmt
+            # The file lister and grep that the snacks.nvim picker calls.
+            fd
+            ripgrep
           ]
           ++ lib.optionals ctx.isLinux [ wl-clipboard ];
 
@@ -65,6 +68,24 @@
                 hash = "sha256-JdNyEV8L2y961voTBbPp6z2odFBQ1Irvx17H/CEyx74=";
               };
             };
+            # Git status in the sign column, left of the icons. fyler can only
+            # place it inline or in a column after the tree (upstream main's
+            # `ui.decorations.area` too, since 2026-11-28), so this patches the
+            # extmark of `extensions.git = { inline = false }`. When nixpkgs
+            # ships a newer version, the assertion fails: then check that the
+            # patch still applies to the new git.lua, or port it, and update
+            # the version below.
+            fyler-nvim =
+              assert lib.assertMsg (vp.fyler-nvim.version == "2.0.0-unstable-2026-06-28")
+                "fyler.nvim is now ${vp.fyler-nvim.version}: check or port the git sign column patch in hosts/shared/features/code/neovim/default.nix, then update its version.";
+              vp.fyler-nvim.overrideAttrs (old: {
+                postPatch = (old.postPatch or "") + ''
+                  substituteInPlace lua/fyler/extensions/git.lua \
+                    --replace-fail \
+                      "{ virt_text = { { icon, hl } }, virt_text_win_col = gc, hl_mode = 'combine' }" \
+                      "{ sign_text = icon, sign_hl_group = hl }"
+                '';
+              });
           in
           [
             vp.catppuccin-nvim
@@ -77,9 +98,8 @@
             vp.nvim-surround
             vp.friendly-snippets
             vp.tmux-nvim
-            vp.nvim-tree-lua
+            fyler-nvim
             vp.bufferline-nvim
-            vp.oil-nvim
             vp.conform-nvim
             vp.outline-nvim
             vp.lualine-nvim

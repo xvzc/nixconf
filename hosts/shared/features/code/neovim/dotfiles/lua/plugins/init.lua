@@ -49,8 +49,7 @@ local specs = {
     end,
   },
   { "plugins.tmux", event = "VimEnter" },
-  { "plugins.nvim-tree", event = "VimEnter" },
-  { "plugins.oil", event = "VimEnter" },
+  { "plugins.fyler", event = "VimEnter" },
   {
     "outline",
     event = "VimEnter",
@@ -73,11 +72,9 @@ local specs = {
       end, { silent = true })
     end,
   },
-  {
-    "snacks",
-    event = "VimEnter",
-    opts = { picker = { enabled = true } },
-  },
+  -- At startup, not on VimEnter, so that bigfile sees the files given on the
+  -- command line, which are read before VimEnter.
+  { "plugins.snacks" },
   { "plugins.blink-cmp", event = "InsertEnter" },
   { "plugins.blink-pairs", event = "InsertEnter" },
 }

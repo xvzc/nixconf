@@ -6,7 +6,7 @@ vim.api.nvim_create_autocmd("FileType", {
   group = group,
   pattern = "NvimTree",
   callback = function(ev)
-    vim.keymap.set({ "n" }, "o", function()
+    vim.keymap.set({ "n" }, "i", function()
       if vim.bo.filetype ~= "NvimTree" then
         return
       end
@@ -48,8 +48,10 @@ require("oil").setup({
   use_default_keymaps = false,
   show_hidden = false,
   win_options = {
-    number = true,
-    relativenumber = true,
+    number = false,
+    relativenumber = false,
+    -- The same left margin as nvim-tree, whose sign column is on by default.
+    signcolumn = "yes",
   },
   keymaps = {
     ["<CR>"] = "actions.select",

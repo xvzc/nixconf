@@ -105,29 +105,6 @@ vim.lsp.enable("ts_ls")
 -- ┌──────────────┐
 -- │ Integrations │
 -- └──────────────┘
-vim.lsp.handlers["client/registerCapability"] = (function(overridden)
-  return function(err, res, ctx)
-    local result = overridden(err, res, ctx)
-    local client = vim.lsp.get_client_by_id(ctx.client_id)
-    if not client then
-      return
-    end
-    for bufnr, _ in pairs(client.attached_buffers) do
-      -- CUSTOM on_attach
-      -- client.server_capabilities.semanticTokensProvider = nil
-      if client.server_capabilities.document_highlight then
-        vim.api.nvim_create_autocmd({ "CursorHold", "CursorHoldI" }, {
-          callback = function()
-            vim.lsp.buf.document_highlight()
-          end,
-          buffer = 0,
-        })
-      end
-    end
-    return result
-  end
-end)(vim.lsp.handlers["client/registerCapability"])
-
 local border = {
   { "┌", "FloatBorder" },
   { "─", "FloatBorder" },
@@ -183,13 +160,6 @@ vim.api.nvim_create_autocmd("LspAttach", {
 
     -- Enable completion triggered by <c-x><c-o>
     vim.bo[ev.buf].omnifunc = "v:lua.vim.lsp.omnifunc"
-
-    vim.api.nvim_create_autocmd({ "CursorMoved" }, {
-      callback = function()
-        vim.lsp.buf.clear_references()
-      end,
-      buffer = 0,
-    })
 
     vim.keymap.set("n", "gd", function()
       Snacks.picker.lsp_definitions()

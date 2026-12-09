@@ -1,4 +1,5 @@
-vim.keymap.set("n", "<leader>e", function()
+-- <leader>E while fyler.nvim (plugins/fyler.lua) is tried on <leader>e.
+vim.keymap.set("n", "<leader>E", function()
   if vim.bo.filetype == "oil" then
     require("oil").close()
     return
@@ -71,11 +72,23 @@ require("nvim-tree").setup({
     vim.api.nvim_set_hl(0, "NvimTreeGitStagedIcon", { fg = "#9fe09d" })
 
     vim.keymap.set("n", "q", api.tree.close, opts("close"))
-    vim.keymap.set("n", "a", api.node.open.edit, opts("open_or_edit"))
+    -- Open a file, or expand/collapse a directory.
+    vim.keymap.set("n", "<CR>", api.node.open.edit, opts("open_or_edit"))
+    vim.keymap.set("n", "o", api.node.open.edit, opts("open_or_edit"))
+    -- Open a file, or enter a directory and make it the root.
+    vim.keymap.set("n", "l", function()
+      local node = api.tree.get_node_under_cursor()
+      if node and node.type == "directory" then
+        api.tree.change_root_to_node(node)
+      else
+        api.node.open.edit()
+      end
+    end, opts("open_or_cd"))
     vim.keymap.set("n", "r", api.tree.reload, opts("reload"))
     vim.keymap.set("n", "H", api.tree.toggle_hidden_filter, opts("toggle_hidden"))
 
     vim.keymap.set("n", "<BS>", api.tree.change_root_to_parent, opts("navigate_up"))
+    vim.keymap.set("n", "h", api.tree.change_root_to_parent, opts("navigate_up"))
     vim.keymap.set(
       "n",
       ".",
