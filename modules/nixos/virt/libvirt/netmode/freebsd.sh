@@ -3,6 +3,9 @@
 # and dual stack; @mgmt@ stays up in every mode. Rendered by ./freebsd.nix,
 # which fills in the NICs' MACs and the resolvers.
 set -u
+# Nothing here reads input. Without this, rc scripts and dhclient read what
+# follows on the terminal, such as the next pasted command.
+exec </dev/null
 
 mgmt_mac=@mgmt_mac@
 ipv4_mac=@ipv4_mac@
@@ -91,8 +94,10 @@ ipv4_up() {
 }
 
 ipv4_down() {
-	service netif stop "$ipv4_if" >/dev/null &&
-		delete_default_route inet
+	# dhclient leaves no pid file where netif looks: it warns, but dhclient
+	# exits by itself once the link is down.
+	service netif stop "$ipv4_if" 2>&1 >/dev/null | grep -v '^dhclient not running?' >&2
+	delete_default_route inet
 }
 
 # netif sends a router solicitation itself (rtsol), rtsold keeps at it.

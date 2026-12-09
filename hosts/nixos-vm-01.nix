@@ -1,7 +1,7 @@
 # The gateway of vmnet6, the IPv6-only network of nixos-desktop-01's SpoofDPI
 # test guests: it advertises the prefix (radvd), answers DNS with DNS64
 # (unbound), and translates to IPv4 with stateful NAT64 (Jool), out over vmnat.
-{ ... }:
+{ pkgs, ... }:
 let
   prefix = "2001:db8:64::/64";
   address = "2001:db8:64::1";
@@ -12,6 +12,12 @@ in
   imports = [
     ./shared/nixos.nix
     ./shared/vm.nix
+  ];
+
+  # For looking at what it serves: DNS64 answers and translated traffic.
+  environment.systemPackages = with pkgs; [
+    dig
+    tcpdump
   ];
 
   # ┌────────────┐
