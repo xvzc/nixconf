@@ -5,9 +5,9 @@
   ...
 }:
 let
-  mkSkills = import ./lib/mk-skills.nix { inherit lib pkgs; };
-  mkAgents = import ./lib/mk-agents.nix { inherit lib pkgs; };
-  mkModelList = import ./lib/mk-model-list.nix { inherit lib; };
+  mkSkills = import ../../lib/mk-skills.nix { inherit lib pkgs; };
+  mkAgents = import ../../lib/mk-agents.nix { inherit lib pkgs; };
+  mkModelList = import ../../lib/mk-model-list.nix { inherit lib; };
 
   # Shared with agents so that `skills.byNames.<name>` checks skill names.
   skills = mkSkills {
@@ -193,7 +193,7 @@ in
         source = agents;
       };
 
-      home.file.".claude/CLAUDE.md".source = ./dotfiles/system.md;
+      home.file.".claude/CLAUDE.md".source = ../../dotfiles/system.md;
 
       home.file.".claude/keybindings.json".text = builtins.toJSON {
         "$schema" = "https://www.schemastore.org/claude-code-keybindings.json";

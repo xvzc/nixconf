@@ -5,11 +5,11 @@ let
 in
 {
   imports = [
-    ./claude.nix
+    ./clients/claude
     ./herdr.nix
-    ./opencode.nix
+    ./clients/opencode
     ./agent-mesh
-    ./pi.nix
+    ./clients/pi
   ];
 
   # ┌────────┐
