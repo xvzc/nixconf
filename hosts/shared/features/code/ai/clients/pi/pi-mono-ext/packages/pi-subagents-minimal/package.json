@@ -1,0 +1,39 @@
+{
+  "name": "@xvzc/pi-subagents-minimal",
+  "version": "1.1.2",
+  "description": "A minimal pi extension for subagent invocation and inspection.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xvzc/pi-subagents-minimal"
+  },
+  "files": [
+    "src"
+  ],
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "subagent"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": ">=0.86.1",
+    "@earendil-works/pi-tui": ">=0.86.1",
+    "@sinclair/typebox": "*"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "scripts": {
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  }
+}

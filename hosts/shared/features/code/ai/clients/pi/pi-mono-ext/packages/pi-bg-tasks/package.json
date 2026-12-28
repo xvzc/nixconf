@@ -1,0 +1,24 @@
+{
+  "name": "pi-bg-tasks",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Pi extension for running shell commands in the background with log tailing, wake notifications, and an interactive overlay.",
+  "type": "module",
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}

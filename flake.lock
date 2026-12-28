@@ -98,11 +98,11 @@
     },
     "multiverse": {
       "locked": {
-        "lastModified": 1795306312,
-        "narHash": "sha256-h9PovMmNg0PbMhqLQngodlbqiWbBUdx6cbBBS7UsS1g=",
+        "lastModified": 1797965398,
+        "narHash": "sha256-ojidNVUyyB/MTTEOAgPyMs0HFaEpk78ZAOmNZGfXQUo=",
         "owner": "fzakaria",
         "repo": "nixpkgs-multiverse",
-        "rev": "e667ced20d0b06493b66f8bbbec4cc52ee995b81",
+        "rev": "f562fcb376b5197ccaf1f7fe4687694ac1fec086",
         "type": "github"
       },
       "original": {
@@ -218,22 +218,6 @@
         "type": "github"
       }
     },
-    "pi-xvzc": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1792829332,
-        "narHash": "sha256-ZnUncSp560QHIj8XaoOZn6gjh1+HFWr7yx4YgIh5dOw=",
-        "owner": "xvzc",
-        "repo": "pi",
-        "rev": "b87860dd54012d3e3e4cf359d737b580c198a23e",
-        "type": "github"
-      },
-      "original": {
-        "owner": "xvzc",
-        "repo": "pi",
-        "type": "github"
-      }
-    },
     "root": {
       "inputs": {
         "assets": "assets",
@@ -243,8 +227,7 @@
         "neovim-nightly-overlay": "neovim-nightly-overlay",
         "nix-darwin": "nix-darwin",
         "nix-homebrew": "nix-homebrew",
-        "nixpkgs": "nixpkgs_2",
-        "pi-xvzc": "pi-xvzc"
+        "nixpkgs": "nixpkgs_2"
       }
     }
   },

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+.specs/
+.pi/
+.worktrees/
+*.tsbuildinfo
+.DS_Store
+.env*
+!.env.example
+package-lock.json
+CHANGELOG.md

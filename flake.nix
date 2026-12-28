@@ -20,11 +20,6 @@
     nix-homebrew.url = "github:zhaofengli-wip/nix-homebrew";
     neovim-nightly-overlay.url = "github:nix-community/neovim-nightly-overlay";
 
-    pi-xvzc = {
-      url = "github:xvzc/pi";
-      flake = false;
-    };
-
     assets = {
       url = "github:xvzc/assets";
       flake = false;
