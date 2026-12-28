@@ -63,7 +63,7 @@ describe("Agents view", () => {
         },
       ]),
     ).toEqual([
-      "❯ Agents · 2 working · 0 finished",
+      "Agents · 2 working · 0 finished",
       "├─ ⠐ worker · 00000000-0000-0043 · 1m 05s",
       "│    ▪ test/model · medium · 1 turns · 2.8k in / 4.1k out",
       "└─ ⠐ worker · 00000000-0000-0006 · 1m 05s",
@@ -74,7 +74,7 @@ describe("Agents view", () => {
         { ...row, turns: 0, inputTokens: undefined, outputTokens: undefined },
       ]),
     ).toEqual([
-      "❯ Agents · 1 working · 0 finished",
+      "Agents · 1 working · 0 finished",
       "└─ ⠐ worker · 00000000-0000-0006 · 1m 05s",
       "     ▪ test/model · medium · 0 turns ·    — in /    — out",
     ]);
@@ -93,7 +93,7 @@ describe("Agents view", () => {
 
   it("always renders the literal labels working and finished, including count 1", () => {
     const header = renderAgents([{ ...row, turns: 1 }])[0];
-    expect(header).toBe("❯ Agents · 1 working · 0 finished");
+    expect(header).toBe("Agents · 1 working · 0 finished");
   });
 
   it("renders an all-finished set with only the finished count", () => {
@@ -112,7 +112,7 @@ describe("Agents view", () => {
           terminalStatus: "failed",
         },
       ])[0],
-    ).toBe("❯ Agents · 0 working · 2 finished");
+    ).toBe("Agents · 0 working · 2 finished");
   });
 
   it("recomputes the working/finished counts from the current rows on every render", () => {
@@ -126,15 +126,13 @@ describe("Agents view", () => {
       phase: "completed",
       terminalStatus: "completed",
     };
-    expect(renderAgents([working])[0]).toBe(
-      "❯ Agents · 1 working · 0 finished",
-    );
+    expect(renderAgents([working])[0]).toBe("Agents · 1 working · 0 finished");
     expect(renderAgents([working, done])[0]).toBe(
-      "❯ Agents · 1 working · 1 finished",
+      "Agents · 1 working · 1 finished",
     );
-    expect(renderAgents([done])[0]).toBe("❯ Agents · 0 working · 1 finished");
+    expect(renderAgents([done])[0]).toBe("Agents · 0 working · 1 finished");
     expect(renderAgents([working, working, done, done])[0]).toBe(
-      "❯ Agents · 2 working · 2 finished",
+      "Agents · 2 working · 2 finished",
     );
   });
 
@@ -173,7 +171,7 @@ describe("Agents view", () => {
         },
       ]),
     ).toEqual([
-      "❯ Agents · 1 working · 4 finished",
+      "Agents · 1 working · 4 finished",
       "├─ ⠐ worker · 00000000-0000-0043 · 1m 05s",
       "│    ▪ test/model · medium · 1 turns · 2.8k in / 4.1k out",
       "├─ ■ worker · 00000000-0000-000a · 1m 05s",
@@ -275,7 +273,7 @@ describe("Agents view", () => {
     );
     view.refresh();
     expect(component?.render()).toEqual([
-      "<accent>❯ </accent><accent><bold>Agents</bold></accent><dim> · </dim><dim>1 working</dim><dim> · </dim><dim>0 finished</dim>",
+      "<accent><bold>Agents</bold></accent><dim> · </dim><dim>1 working</dim><dim> · </dim><dim>0 finished</dim>",
       "<muted>└─ </muted><accent>⠐</accent><text> worker</text><dim> · 00000000-0000-0006 · 1m 05s</dim>",
       "<muted>     </muted><dim>▪ test/model · medium · 1 turns · 2.8k in / 4.1k out</dim>",
     ]);
@@ -307,7 +305,7 @@ describe("Agents view", () => {
       },
     ];
     expect(renderAgents(mixed)).toEqual([
-      "❯ Agents · 3 working · 0 finished",
+      "Agents · 3 working · 0 finished",
       "├─ ⠐ worker · 00000000-0000-0002 · 1m 05s",
       "│    ▪ test/model · medium ·  7 turns ·   9.5k in /  1.2k out",
       "├─ ⠐ worker · 00000000-0000-0003 · 1m 05s",
@@ -403,7 +401,7 @@ describe("Agents view", () => {
       },
     ];
     expect(renderAgents(mixed)).toEqual([
-      "❯ Agents · 3 working · 0 finished",
+      "Agents · 3 working · 0 finished",
       "├─ ⠐ worker · 00000000-0000-0001 · 1m 05s",
       "│    ▪ test/model · medium ·  4 turns · 9.5k in / 1.2k out",
       "├─ ⠐ worker · 00000000-0000-0002 · 1m 05s",
@@ -438,7 +436,7 @@ describe("Agents view", () => {
       },
     ];
     expect(renderAgents(mixed)).toEqual([
-      "❯ Agents · 3 working · 0 finished",
+      "Agents · 3 working · 0 finished",
       "├─ ⠐ worker · 00000000-0000-0002 · 1m 05s",
       "│    ▪ test/model · medium ·  7 turns ·   9.5k in /  1.2k out",
       "├─ ⠐ worker · 00000000-0000-0003 · 1m 05s",
@@ -498,7 +496,7 @@ describe("Agents view", () => {
   it("keeps minimum column widths so a single small row does not collapse", () => {
     // Minimums: turns 7 ("7 turns"), tokens 4 ("9.5k"). Pinned here.
     expect(renderAgents([row])).toEqual([
-      "❯ Agents · 1 working · 0 finished",
+      "Agents · 1 working · 0 finished",
       "└─ ⠐ worker · 00000000-0000-0006 · 1m 05s",
       "     ▪ test/model · medium · 1 turns · 2.8k in / 4.1k out",
     ]);
@@ -507,7 +505,7 @@ describe("Agents view", () => {
         { ...row, turns: 0, inputTokens: undefined, outputTokens: undefined },
       ]),
     ).toEqual([
-      "❯ Agents · 1 working · 0 finished",
+      "Agents · 1 working · 0 finished",
       "└─ ⠐ worker · 00000000-0000-0006 · 1m 05s",
       "     ▪ test/model · medium · 0 turns ·    — in /    — out",
     ]);

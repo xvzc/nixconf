@@ -6,6 +6,7 @@ import {
   stripTerminalSequences,
   TUI_KEYBINDINGS,
   type TUI,
+  type TuiMouseEvent,
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -118,6 +119,23 @@ function createMockTui() {
   return {
     tui: { requestRender } as unknown as TUI,
     requestRender,
+  };
+}
+
+function makeMouseEvent(overrides: Partial<TuiMouseEvent>): TuiMouseEvent {
+  return {
+    type: "press",
+    button: "left",
+    x: 0,
+    y: 0,
+    screenX: overrides.x ?? 0,
+    screenY: overrides.y ?? 0,
+    width: 100,
+    height: 24,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    ...overrides,
   };
 }
 
@@ -664,6 +682,227 @@ describe("FleetOverlayComponent", () => {
     vi.advanceTimersByTime(3000);
     expect(requestRender).toHaveBeenCalledTimes(2);
   });
+
+  it("handles mouse click selection and double-click zoom on master-list rows", () => {
+    const first = makeItem({
+      session_id: "00000000-0000-0001" as SessionId,
+      agent: "alpha",
+      output: "Alpha output",
+    });
+    const second = makeItem({
+      session_id: "00000000-0000-0002" as SessionId,
+      agent: "beta",
+      output: "Beta output",
+    });
+    const { source } = createMockSource([first, second]);
+    const { tui } = createMockTui();
+    const overlay = new FleetOverlayComponent(
+      tui,
+      mockTheme,
+      source,
+      mockContext,
+      vi.fn(),
+    );
+
+    const lines = overlay.render(100);
+    const betaRowY = lines.findIndex((line) => line.includes("beta"));
+    expect(betaRowY).toBeGreaterThanOrEqual(0);
+
+    // Left press on beta selects beta immediately
+    const pressRes = overlay.handleMouse(
+      makeMouseEvent({ type: "press", button: "left", x: 5, y: betaRowY }),
+    );
+    expect(pressRes).toEqual({ handled: true, render: true });
+    expect(overlay.render(100).join("\n")).toContain("Beta output");
+
+    // Single click does not zoom in wide mode
+    const singleClickRes = overlay.handleMouse(
+      makeMouseEvent({
+        type: "click",
+        button: "left",
+        x: 5,
+        y: betaRowY,
+        clickCount: 1,
+      }),
+    );
+    expect(singleClickRes).toEqual({ handled: true, render: false });
+    expect(overlay.render(100).join("\n")).not.toContain("[zoom]");
+
+    // Double-click zooms into detail view
+    const dblClickRes = overlay.handleMouse(
+      makeMouseEvent({
+        type: "click",
+        button: "left",
+        x: 5,
+        y: betaRowY,
+        clickCount: 2,
+      }),
+    );
+    expect(dblClickRes).toEqual({ handled: true, render: true });
+    const zoomedText = overlay.render(100).join("\n");
+    expect(zoomedText).toContain("[zoom]");
+    expect(zoomedText).toContain("Beta output");
+
+    // Mouse input is ignored while steer mode is active
+    overlay.handleInput("s");
+    expect(
+      overlay.handleMouse(
+        makeMouseEvent({
+          type: "wheel",
+          button: "none",
+          x: 50,
+          y: 8,
+          wheelDelta: -1,
+        }),
+      ),
+    ).toBeUndefined();
+
+    overlay.dispose();
+  });
+
+  it("handles mouse wheel scrolling in detail pane and selection navigation in master list pane", () => {
+    const manyLines = Array.from(
+      { length: 30 },
+      (_, i) => `Line ${i + 1}`,
+    ).join("\n");
+    const first = makeItem({
+      session_id: "00000000-0000-0001" as SessionId,
+      agent: "alpha",
+      status: "running",
+      output: manyLines,
+    });
+    const second = makeItem({
+      session_id: "00000000-0000-0002" as SessionId,
+      agent: "beta",
+      status: "running",
+      output: "Beta body",
+    });
+    const { source } = createMockSource([first, second]);
+    const { tui } = createMockTui();
+    const overlay = new FleetOverlayComponent(
+      tui,
+      mockTheme,
+      source,
+      mockContext,
+      vi.fn(),
+      { detailPageSize: 6 },
+    );
+
+    const lines = overlay.render(100);
+    const dividerX = lines[3].indexOf(" │ ") + 1;
+    expect(dividerX).toBeGreaterThan(10);
+    expect(lines.join("\n")).toContain("follow:on");
+    expect(lines.join("\n")).toContain("Line 30");
+
+    // Wheel up in detail pane scrolls up and turns follow off
+    const upRes = overlay.handleMouse(
+      makeMouseEvent({
+        type: "wheel",
+        button: "none",
+        x: dividerX + 10,
+        y: 8,
+        wheelDelta: -2,
+      }),
+    );
+    expect(upRes).toEqual({ handled: true, render: true });
+    const afterUp = overlay.render(100).join("\n");
+    expect(afterUp).toContain("follow:off");
+    expect(afterUp).not.toContain("Line 30");
+
+    // Wheel down in detail pane back to bottom re-enables follow
+    const downRes = overlay.handleMouse(
+      makeMouseEvent({
+        type: "wheel",
+        button: "none",
+        x: dividerX + 10,
+        y: 8,
+        wheelDelta: 4,
+      }),
+    );
+    expect(downRes).toEqual({ handled: true, render: true });
+    const afterDown = overlay.render(100).join("\n");
+    expect(afterDown).toContain("follow:on");
+    expect(afterDown).toContain("Line 30");
+
+    // Wheel down in master list pane selects beta
+    const listDownRes = overlay.handleMouse(
+      makeMouseEvent({
+        type: "wheel",
+        button: "none",
+        x: 5,
+        y: 4,
+        wheelDelta: 1,
+      }),
+    );
+    expect(listDownRes).toEqual({ handled: true, render: true });
+    expect(overlay.render(100).join("\n")).toContain("Beta body");
+
+    // Wheel up in master list pane returns to alpha
+    const listUpRes = overlay.handleMouse(
+      makeMouseEvent({
+        type: "wheel",
+        button: "none",
+        x: 5,
+        y: 4,
+        wheelDelta: -1,
+      }),
+    );
+    expect(listUpRes).toEqual({ handled: true, render: true });
+    expect(overlay.render(100).join("\n")).toContain("Line 30");
+
+    overlay.dispose();
+  });
+
+  it("switches Output and Activity tabs when clicking tab headers", () => {
+    const { source } = createMockSource([
+      makeItem({
+        output: "Output tab content",
+        activity: [
+          {
+            timestamp: "2026-01-01T00:00:05.000Z",
+            kind: "tool_start",
+            text: "Activity tab content",
+          },
+        ],
+      }),
+    ]);
+    const { tui } = createMockTui();
+    const overlay = new FleetOverlayComponent(
+      tui,
+      mockTheme,
+      source,
+      mockContext,
+      vi.fn(),
+    );
+
+    const lines = overlay.render(100);
+    const tabsY = lines.findIndex((line) => line.includes("[1:Output]"));
+    expect(tabsY).toBeGreaterThanOrEqual(0);
+    const activityX = lines[tabsY].indexOf("2:Activity");
+    const outputX = lines[tabsY].indexOf("1:Output");
+    expect(activityX).toBeGreaterThan(0);
+    expect(outputX).toBeGreaterThan(0);
+
+    // Click Activity tab
+    const toActivity = overlay.handleMouse(
+      makeMouseEvent({ type: "press", button: "left", x: activityX, y: tabsY }),
+    );
+    expect(toActivity).toEqual({ handled: true, render: true });
+    const activityText = overlay.render(100).join("\n");
+    expect(activityText).toContain("[2:Activity]");
+    expect(activityText).toContain("Activity tab content");
+
+    // Click Output tab
+    const toOutput = overlay.handleMouse(
+      makeMouseEvent({ type: "press", button: "left", x: outputX, y: tabsY }),
+    );
+    expect(toOutput).toEqual({ handled: true, render: true });
+    const outputText = overlay.render(100).join("\n");
+    expect(outputText).toContain("[1:Output]");
+    expect(outputText).toContain("Output tab content");
+
+    overlay.dispose();
+  });
 });
 
 describe("FleetPickerComponent", () => {
@@ -790,6 +1029,87 @@ describe("FleetPickerComponent", () => {
     } finally {
       setKeybindings(previousKeybindings);
     }
+  });
+
+  it("supports mouse wheel navigation and mouse click selection/open", () => {
+    const first = makeItem({
+      session_id: "00000000-0000-0001" as SessionId,
+      agent: "alpha",
+    });
+    const second = makeItem({
+      session_id: "00000000-0000-0002" as SessionId,
+      agent: "beta",
+    });
+    const third = makeItem({
+      session_id: "00000000-0000-0003" as SessionId,
+      agent: "gamma",
+    });
+    const mock = createMockSource([first, second, third]);
+    const { tui } = createMockTui();
+    const done = vi.fn<(res: FleetPickerResult) => void>();
+
+    const picker = new FleetPickerComponent(
+      tui,
+      mockTheme,
+      mock.source,
+      mockContext,
+      done,
+    );
+
+    const initialLines = picker.render(90);
+    expect(initialLines.find((l) => l.includes("alpha"))).toContain("▸");
+
+    // Wheel down moves selection to beta
+    expect(
+      picker.handleMouse(
+        makeMouseEvent({
+          type: "wheel",
+          button: "none",
+          x: 10,
+          y: 2,
+          wheelDelta: 1,
+        }),
+      ),
+    ).toEqual({ handled: true, render: true });
+    const afterWheelDown = picker.render(90);
+    expect(afterWheelDown.find((l) => l.includes("beta"))).toContain("▸");
+
+    // Wheel up moves selection back to alpha
+    expect(
+      picker.handleMouse(
+        makeMouseEvent({
+          type: "wheel",
+          button: "none",
+          x: 10,
+          y: 2,
+          wheelDelta: -1,
+        }),
+      ),
+    ).toEqual({ handled: true, render: true });
+    const afterWheelUp = picker.render(90);
+    expect(afterWheelUp.find((l) => l.includes("alpha"))).toContain("▸");
+
+    // Press on gamma selects gamma
+    const gammaY = afterWheelUp.findIndex((line) => line.includes("gamma"));
+    expect(gammaY).toBeGreaterThanOrEqual(0);
+    expect(
+      picker.handleMouse(
+        makeMouseEvent({ type: "press", button: "left", x: 8, y: gammaY }),
+      ),
+    ).toEqual({ handled: true, render: true });
+    expect(picker.render(90).find((l) => l.includes("gamma"))).toContain("▸");
+    expect(done).not.toHaveBeenCalled();
+
+    // Click on gamma opens Fleet View on gamma
+    expect(
+      picker.handleMouse(
+        makeMouseEvent({ type: "click", button: "left", x: 8, y: gammaY }),
+      ),
+    ).toEqual({ handled: true, render: false });
+    expect(done).toHaveBeenCalledWith({
+      action: "open",
+      sessionId: "00000000-0000-0003",
+    });
   });
 });
 

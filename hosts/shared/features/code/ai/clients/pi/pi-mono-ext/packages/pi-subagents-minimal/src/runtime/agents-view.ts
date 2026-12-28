@@ -145,7 +145,7 @@ function finishedCount(ordered: AgentViewRow[]): number {
 }
 
 function headerText(ordered: AgentViewRow[]): string {
-  return `❯ Agents · ${workingCount(ordered)} working · ${finishedCount(ordered)} finished`;
+  return `Agents · ${workingCount(ordered)} working · ${finishedCount(ordered)} finished`;
 }
 
 export function renderAgents(
@@ -178,8 +178,7 @@ function renderThemedAgents(
   const ordered = orderedRows(rows);
   const widths = computeStatsWidths(ordered);
   const lines = [
-    theme.fg("accent", "❯ ") +
-      theme.fg("accent", theme.bold("Agents")) +
+    theme.fg("accent", theme.bold("Agents")) +
       theme.fg("dim", " · ") +
       theme.fg("dim", `${workingCount(ordered)} working`) +
       theme.fg("dim", " · ") +

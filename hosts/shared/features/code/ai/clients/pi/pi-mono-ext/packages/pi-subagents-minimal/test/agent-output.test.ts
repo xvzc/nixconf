@@ -78,6 +78,42 @@ describe("subagent_output Agent Output rendering", () => {
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
+  it("renders subagent_call call title without ❯ or ❮", () => {
+    const tool = createTools(services).find(
+      (entry) => entry.name === "subagent_call",
+    )!;
+    const args = { type: "new", agent: "reviewer", prompt: "check" } as const;
+    const settled = tool.renderCall!(args as any, theme, {
+      args,
+      toolCallId: "",
+      state: { accepted: true, sessionId: "00000000-0000-0001" },
+      isPartial: false,
+      expanded: false,
+    } as any);
+    const settledText = rendered(settled);
+    expect(settledText).toBe(
+      "<toolTitle>subagents call</toolTitle><dim> · reviewer · new · 00000000-0000-0001</dim>",
+    );
+    expect(settledText).not.toMatch(/[❯❮]/);
+  });
+
+  it("hides subagent_output call shell silently", () => {
+    const tool = createTools(services).find(
+      (entry) => entry.name === "subagent_output",
+    )!;
+    expect(tool.renderShell).toBe("self");
+    expect(
+      rendered(
+        tool.renderCall!(
+          { session_id: "00000000-0000-0001" } as any,
+          theme,
+          {} as any,
+        ),
+      ),
+    ).toBe("");
+    expect(rendered(tool.renderCall!({} as any, theme, {} as any))).toBe("");
+  });
+
   it("uses the same exact collapsed and expanded success, error, and status rendering", () => {
     const success = {
       agent: "reviewer",
@@ -90,38 +126,30 @@ describe("subagent_output Agent Output rendering", () => {
       error: "failed\n\u001b[31msafely",
     };
     const status = { agent: "reviewer", status: "stopped" };
-    const failedHeading =
-      "<error>x</error> <toolTitle>Agent Output</toolTitle><dim> · reviewer</dim>";
 
-    expect(rendered(renderOutputResult(success, false))).toBe(
-      "<success>❮</success> <toolTitle>Agent Output</toolTitle><dim> · reviewer</dim>",
-    );
+    // Collapsed success stays quiet and does not dump output body or ❯/❮.
+    expect(rendered(renderOutputResult(success, false))).toBe("");
     expect(semanticLines(renderOutputResult(success, true))).toEqual([
-      "<success>❮</success> <toolTitle>Agent Output</toolTitle><dim> · reviewer</dim>",
       "<toolOutput>answer",
       "safe</toolOutput>",
     ]);
-    // Failure headings carry only glyph/title/metadata; the reason renders as
-    // an indented body even when collapsed.
+    expect(rendered(renderOutputResult(success, true))).not.toMatch(/[❯❮]/);
+    // Failure reason renders as an indented line even when collapsed.
     expect(semanticLines(renderOutputResult(error, false))).toEqual([
-      failedHeading,
-      "<error>failed safely</error>",
+      "<error>x</error> <error>failed safely</error>",
     ]);
     expect(semanticLines(renderOutputResult(error, true))).toEqual([
-      failedHeading,
-      "<error>failed safely</error>",
+      "<error>x</error> <error>failed safely</error>",
       "<toolOutput>failed",
       "safely</toolOutput>",
     ]);
     expect(semanticLines(renderOutputResult(status, false))).toEqual([
-      failedHeading,
-      "<error>stopped</error>",
+      "<error>x</error> <error>stopped</error>",
     ]);
     // Status-only failures have nothing beyond the reason, so expanded does
     // not duplicate it.
     expect(semanticLines(renderOutputResult(status, true))).toEqual([
-      failedHeading,
-      "<error>stopped</error>",
+      "<error>x</error> <error>stopped</error>",
     ]);
     const capped = rendered(
       renderOutputResult(
@@ -198,21 +226,16 @@ describe("subagent_output Agent Output rendering", () => {
     );
   });
 
-  it("uses x for terminal failure statuses and ❮ for non-failure statuses", () => {
+  it("uses x for terminal failure statuses and stays empty when collapsed for non-failure statuses", () => {
     for (const status of ["failed", "aborted", "stopped"] as const) {
       expect(
         semanticLines(renderOutputResult({ agent: "reviewer", status }, false)),
-      ).toEqual([
-        `<error>x</error> <toolTitle>Agent Output</toolTitle><dim> · reviewer</dim>`,
-        `<error>${status}</error>`,
-      ]);
+      ).toEqual([`<error>x</error> <error>${status}</error>`]);
     }
     for (const status of ["completed", "queued", "running"] as const) {
       expect(
         rendered(renderOutputResult({ agent: "reviewer", status }, false)),
-      ).toBe(
-        `<success>❮</success> <toolTitle>Agent Output</toolTitle><dim> · reviewer</dim>`,
-      );
+      ).toBe("");
     }
     expect(
       rendered(
@@ -234,11 +257,11 @@ describe("subagent_output Agent Output rendering", () => {
       false,
     );
     const lines = component?.render(200) ?? [];
-    expect(lines).toHaveLength(2);
-    expect(lines[0]).toContain("Agent Output");
-    expect(lines[0]).not.toContain("boom");
-    expect(lines[1]?.startsWith("  ")).toBe(true);
-    expect(lines[1]).toContain("<error>boom with controls</error>");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.startsWith("  ")).toBe(true);
+    expect(lines[0]).toContain(
+      "<error>x</error> <error>boom with controls</error>",
+    );
   });
 
   it("caps the always-visible reason at 120 characters", () => {
@@ -249,8 +272,7 @@ describe("subagent_output Agent Output rendering", () => {
       ),
     );
     expect(lines).toEqual([
-      "<error>x</error> <toolTitle>Agent Output</toolTitle><dim> · reviewer</dim>",
-      `<error>${"y".repeat(119)}…</error>`,
+      `<error>x</error> <error>${"y".repeat(119)}…</error>`,
     ]);
   });
 
@@ -284,10 +306,7 @@ describe("subagent_output Agent Output rendering", () => {
         true,
       ),
     );
-    expect(lines).toEqual([
-      "<error>x</error> <toolTitle>Agent Output</toolTitle><dim> · reviewer</dim>",
-      "<error>failed</error>",
-    ]);
+    expect(lines).toEqual(["<error>x</error> <error>failed</error>"]);
   });
 
   it("falls back to error code, status, or a generic label", () => {
@@ -298,21 +317,15 @@ describe("subagent_output Agent Output rendering", () => {
           false,
         ),
       ),
-    ).toEqual([
-      "<error>x</error> <toolTitle>Agent Output</toolTitle>",
-      "<error>SESSION_NOT_FOUND</error>",
-    ]);
+    ).toEqual(["<error>x</error> <error>SESSION_NOT_FOUND</error>"]);
     expect(
       semanticLines(
         renderOutputResult({ agent: "reviewer", status: "aborted" }, false),
-      )[1],
-    ).toBe("<error>aborted</error>");
+      )[0],
+    ).toBe("<error>x</error> <error>aborted</error>");
     expect(
       semanticLines(renderOutputResult({ error: 123 } as never, false)),
-    ).toEqual([
-      "<error>x</error> <toolTitle>Agent Output</toolTitle>",
-      "<error>Agent failed.</error>",
-    ]);
+    ).toEqual(["<error>x</error> <error>Agent failed.</error>"]);
   });
 
   it("omits blank provider text and sanitizes carriage returns in expanded UI", () => {

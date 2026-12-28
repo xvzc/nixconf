@@ -118,10 +118,10 @@ export function agentOutputFailureReason(
 }
 
 /**
- * True when Agent Output must use the `x` failure glyph: a retrieval error
+ * True when Agent Output must render as a failure: a retrieval error
  * envelope, any present `error` field, or a terminal failure status
  * (`failed`, `aborted`, `stopped`). `completed` (even with a status-only
- * body) stays `❯`.
+ * body) is non-failing.
  */
 export function isAgentOutputFailure(
   details: AgentOutputData,
@@ -154,27 +154,14 @@ export function renderAgentOutput(
   const container = new Container();
   const error = details.error;
   const failed = isAgentOutputFailure(details, raw);
-  container.addChild(
-    new Text(
-      failed
-        ? `${theme.fg("error", "x")} ${theme.fg("toolTitle", "Agent Output")}` +
-            (details.agent
-              ? theme.fg("dim", ` · ${displayText(details.agent)}`)
-              : "")
-        : `${theme.fg("success", "❮")} ${theme.fg("toolTitle", "Agent Output")}` +
-            (details.agent
-              ? theme.fg("dim", ` · ${displayText(details.agent)}`)
-              : ""),
-      0,
-      0,
-    ),
-  );
   if (failed) {
     // The reason is always visible, even when collapsed, so failures are never
-    // silent. The heading carries only glyph/title/metadata.
+    // silent.
     const reason =
       agentOutputFailureReason(details, raw) ?? AGENT_OUTPUT_GENERIC_FAILURE;
-    container.addChild(new Text(theme.fg("error", reason), 2, 0));
+    container.addChild(
+      new Text(`${theme.fg("error", "x")} ${theme.fg("error", reason)}`, 2, 0),
+    );
     if (expanded) {
       if (details.output !== undefined) {
         // Preserve actual/partial output alongside the reason, unless it

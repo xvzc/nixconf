@@ -38,9 +38,9 @@ const HEADING = (counts: string) =>
   `<success>✓</success> <toolTitle>Agent Status</toolTitle><dim>${counts}</dim>`;
 
 describe("subagent_status Agent Status rendering", () => {
-  it("hides the default tool call row", () => {
+  it("renders the standardized subagents status tool call row", () => {
     const call = statusTool().renderCall!({} as any, theme, {} as any);
-    expect(call.render(200)).toEqual([]);
+    expect(rendered(call)).toBe("<toolTitle>subagents status</toolTitle>");
   });
 
   it("renders the exact collapsed and expanded shape", () => {

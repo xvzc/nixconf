@@ -165,7 +165,7 @@ interface SubagentCallRenderState {
  * True when a settled `subagent_call` result is a tool-level failure before
  * queued/steer acceptance (schema/runtime error envelope or host `isError`).
  * A later background child failure never flows through this result, so an
- * accepted queued call stays `❯`.
+ * accepted queued call stays non-failed.
  */
 function isSubagentCallFailure(
   result: AgentToolResult<unknown>,
@@ -234,7 +234,8 @@ function subagentCallMetadata(
   ];
   const metadata = parts.filter((value) => value !== undefined).join(" · ");
   return (
-    theme.fg("toolTitle", "Agent Call") + theme.fg("dim", ` · ${metadata}`)
+    theme.fg("toolTitle", theme.bold("subagents call")) +
+    theme.fg("dim", ` · ${metadata}`)
   );
 }
 
@@ -329,15 +330,20 @@ class SubagentCallSpinner extends Container {
 
   private refresh(): void {
     if (!this.theme) return;
-    const marker = this.failed
-      ? "x"
-      : this.accepted
-        ? "❯"
-        : SUBAGENT_SPINNER_FRAMES[this.frame];
-    const color = this.failed ? "error" : "accent";
-    this.heading.setText(
-      `${this.theme.fg(color, marker)} ${subagentCallMetadata(this.theme, this.agent, this.operation, this.sessionId)}`,
+    const title = subagentCallMetadata(
+      this.theme,
+      this.agent,
+      this.operation,
+      this.sessionId,
     );
+    if (this.failed) {
+      this.heading.setText(`${this.theme.fg("error", "x")} ${title}`);
+    } else if (this.accepted) {
+      this.heading.setText(title);
+    } else {
+      const marker = SUBAGENT_SPINNER_FRAMES[this.frame];
+      this.heading.setText(`${this.theme.fg("accent", marker)} ${title}`);
+    }
   }
 }
 
@@ -520,15 +526,19 @@ export function createTools(services?: Partial<ToolServices>) {
         const existing = last ?? stored ?? registered;
         if (id === undefined) {
           stopSubagentCallSpinner({ ...context, state });
-          const marker =
-            state.failed === true
-              ? theme.fg("error", "x")
-              : theme.fg("accent", state.accepted ? "❯" : "⠐");
-          return new Text(
-            `${marker} ${subagentCallMetadata(theme, state.agent, context.args.type, state.sessionId)}`,
-            0,
-            0,
+          const title = subagentCallMetadata(
+            theme,
+            state.agent,
+            context.args.type,
+            state.sessionId,
           );
+          if (state.failed === true) {
+            return new Text(`${theme.fg("error", "x")} ${title}`, 0, 0);
+          }
+          if (state.accepted) {
+            return new Text(title, 0, 0);
+          }
+          return new Text(`${theme.fg("accent", "⠐")} ${title}`, 0, 0);
         }
 
         const lastWasReplaced =
@@ -664,12 +674,12 @@ export function createTools(services?: Partial<ToolServices>) {
       description:
         "Read the observed output of a subagent session after its completion notification has been received. Do not use this tool to wait for or poll a running subagent.",
       parameters: SubagentOutputSchema,
+      renderShell: "self",
       execute: async (_toolCallId, params) =>
         safeExecute(async () => {
           if (!sessions) unbound("session", "subagent_output");
           return payloadResult(await sessions.output(params));
         }),
-      // Hide the default tool-call row; only renderResult (Agent Output) shows.
       renderCall() {
         return new Container();
       },
@@ -693,9 +703,12 @@ export function createTools(services?: Partial<ToolServices>) {
           if (!registry) unbound("agent registry", "subagent_list");
           return payloadResult(await registry.list({}));
         }),
-      // Hide the default tool-call row; only renderResult (Agent List) shows.
-      renderCall() {
-        return new Container();
+      renderCall(_args, theme) {
+        return new Text(
+          theme.fg("toolTitle", theme.bold("subagents list")),
+          0,
+          0,
+        );
       },
       renderResult(result, { expanded }, theme) {
         return renderAgentList(result.details, expanded, theme);
@@ -711,9 +724,12 @@ export function createTools(services?: Partial<ToolServices>) {
           if (!status) unbound("status", "subagent_status");
           return payloadResult(await status.status({}));
         }),
-      // Hide the default tool-call row; only renderResult (Agent Status) shows.
-      renderCall() {
-        return new Container();
+      renderCall(_args, theme) {
+        return new Text(
+          theme.fg("toolTitle", theme.bold("subagents status")),
+          0,
+          0,
+        );
       },
       renderResult(result, { expanded }, theme) {
         return renderAgentStatus(result.details, expanded, theme);

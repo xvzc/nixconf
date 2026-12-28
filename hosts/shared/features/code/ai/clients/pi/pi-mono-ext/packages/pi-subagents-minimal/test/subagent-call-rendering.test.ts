@@ -56,23 +56,23 @@ const unusedServices = {
 // The heading carries only agent and operation metadata; successful results
 // append the observed session ID. Steer carries no execution mode label.
 const pending = (agent: string, operation: "new" | "resume") =>
-  `<accent>⠐</accent> <toolTitle>Agent Call</toolTitle><dim> · ${agent} · ${operation}</dim>`;
+  `<accent>⠐</accent> <toolTitle>subagents call</toolTitle><dim> · ${agent} · ${operation}</dim>`;
 const accepted = (
   agent: string,
   operation: "new" | "resume",
   sessionId?: string,
 ) =>
-  `<accent>❯</accent> <toolTitle>Agent Call</toolTitle><dim> · ${agent} · ${operation}${sessionId ? ` · ${sessionId}` : ""}</dim>`;
+  `<toolTitle>subagents call</toolTitle><dim> · ${agent} · ${operation}${sessionId ? ` · ${sessionId}` : ""}</dim>`;
 const pendingSteer = (agent?: string) =>
   agent
-    ? `<accent>⠐</accent> <toolTitle>Agent Call</toolTitle><dim> · ${agent} · steer</dim>`
-    : `<accent>⠐</accent> <toolTitle>Agent Call</toolTitle><dim> · steer</dim>`;
+    ? `<accent>⠐</accent> <toolTitle>subagents call</toolTitle><dim> · ${agent} · steer</dim>`
+    : `<accent>⠐</accent> <toolTitle>subagents call</toolTitle><dim> · steer</dim>`;
 const acceptedSteer = (agent: string) =>
-  `<accent>❯</accent> <toolTitle>Agent Call</toolTitle><dim> · ${agent} · steer</dim>`;
+  `<toolTitle>subagents call</toolTitle><dim> · ${agent} · steer</dim>`;
 const failed = (agent: string, operation: "new" | "resume") =>
-  `<error>x</error> <toolTitle>Agent Call</toolTitle><dim> · ${agent} · ${operation}</dim>`;
+  `<error>x</error> <toolTitle>subagents call</toolTitle><dim> · ${agent} · ${operation}</dim>`;
 const failedSteer = (agent: string) =>
-  `<error>x</error> <toolTitle>Agent Call</toolTitle><dim> · ${agent} · steer</dim>`;
+  `<error>x</error> <toolTitle>subagents call</toolTitle><dim> · ${agent} · steer</dim>`;
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -191,7 +191,7 @@ describe("subagent_call ToolCall rendering", () => {
     // Background resume identification updates presentation metadata only.
     expect(updates).toEqual([]);
     expect(rendered(call)).toBe(
-      "<accent>⠐</accent> <toolTitle>Agent Call</toolTitle><dim> · resume</dim>",
+      "<accent>⠐</accent> <toolTitle>subagents call</toolTitle><dim> · resume</dim>",
     );
     context.isPartial = false;
     context.lastComponent = call;
@@ -228,7 +228,7 @@ describe("subagent_call ToolCall rendering", () => {
       const call = tool.renderCall!(args, theme(), context);
       expect(rendered(call)).toBe(
         args.type === "resume"
-          ? "<accent>⠐</accent> <toolTitle>Agent Call</toolTitle><dim> · resume</dim>"
+          ? "<accent>⠐</accent> <toolTitle>subagents call</toolTitle><dim> · resume</dim>"
           : pending("reviewer", args.type as "new"),
       );
       const result = await tool.execute(
@@ -376,7 +376,7 @@ describe("subagent_call ToolCall rendering", () => {
       "subagent_call",
       args,
     );
-    expect(exportedCall).toContain("Agent Call");
+    expect(exportedCall).toContain("subagents call");
     expect(exportedCall).toContain("steer");
     expect(exportedCall).not.toContain("background");
     expect(exportedCall).not.toContain("reviewer");
@@ -644,7 +644,7 @@ describe("subagent_call ToolCall rendering", () => {
         .split("\n")
         .map((line) => line.trim())
         .filter(Boolean),
-    ).toEqual(["x Agent Call · reviewer · new", "missing model"]);
+    ).toEqual(["x subagents call · reviewer · new", "missing model"]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -730,7 +730,7 @@ describe("subagent_call ToolCall rendering", () => {
       .split("\n")
       .map((line) => line.trim())
       .filter(Boolean);
-    expect(lines[0]).toBe("x Agent Call · reviewer · new");
+    expect(lines[0]).toBe("x subagents call · reviewer · new");
     expect(lines).toContain("task");
     expect(lines).toContain("missing model");
     expect(vi.getTimerCount()).toBe(0);
@@ -770,7 +770,7 @@ describe("subagent_call ToolCall rendering", () => {
       "subagent_call",
       args,
     );
-    expect(exportedCall).toContain("Agent Call");
+    expect(exportedCall).toContain("subagents call");
     const exported = exporter.renderResult(
       "export-failure",
       "subagent_call",
@@ -825,7 +825,7 @@ describe("subagent_call ToolCall rendering", () => {
       width: 200,
     });
     expect(exporter.renderCall("shared-id", "subagent_call", args)).toContain(
-      "Agent Call",
+      "subagents call",
     );
     expect(
       exporter.renderResult(
@@ -917,7 +917,7 @@ describe("subagent_call ToolCall rendering", () => {
         .split("\n")
         .map((line) => line.trim())
         .filter(Boolean),
-    ).toEqual(["❯ Agent Call · reviewer · resume"]);
+    ).toEqual(["subagents call · reviewer · resume"]);
     vi.advanceTimersByTime(80);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -940,7 +940,7 @@ describe("subagent_call ToolCall rendering", () => {
       { requestRender: vi.fn() } as any,
       "/project",
     );
-    expect(host.render(200).join("\n")).toContain("Agent Call");
+    expect(host.render(200).join("\n")).toContain("subagents call");
     expect(vi.getTimerCount()).toBe(1);
 
     host.markExecutionStarted();
@@ -957,13 +957,13 @@ describe("subagent_call ToolCall rendering", () => {
     const settled = host.render(200).join("\n");
     expect(settled).not.toContain("Agent Output");
     expect(settled).toContain("reviewer");
-    expect(settled).toContain("Agent Call");
+    expect(settled).toContain("subagents call");
     expect(
       stripTerminalSequences(settled)
         .split("\n")
         .map((line) => line.trim())
         .filter(Boolean),
-    ).toEqual(["❯ Agent Call · reviewer · new"]);
+    ).toEqual(["subagents call · reviewer · new"]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -978,7 +978,7 @@ describe("subagent_call ToolCall rendering", () => {
     const replayContext = renderContext(args, "replay");
     replayContext.executionStarted = true;
     expect(rendered(tool.renderCall!(args, theme(), replayContext))).toBe(
-      "<accent>❯</accent> <toolTitle>Agent Call</toolTitle><dim> · resume</dim>",
+      "<toolTitle>subagents call</toolTitle><dim> · resume</dim>",
     );
     expect(vi.getTimerCount()).toBe(0);
 
@@ -989,7 +989,7 @@ describe("subagent_call ToolCall rendering", () => {
       width: 200,
     });
     const exportedCall = exporter.renderCall("export", "subagent_call", args);
-    expect(exportedCall).toContain("Agent Call");
+    expect(exportedCall).toContain("subagents call");
     expect(exportedCall).toContain("resume");
     expect(exportedCall).not.toContain("reviewer");
     const result = exporter.renderResult(
@@ -1088,7 +1088,7 @@ describe("subagent_call session ID heading", () => {
       context,
     );
     expect(rendered(tool.renderCall!(args, theme(), context))).toBe(
-      "<accent>❯</accent> <toolTitle>Agent Call</toolTitle><dim> · reviewer · steer · 00000000-0000-0066</dim>",
+      "<toolTitle>subagents call</toolTitle><dim> · reviewer · steer · 00000000-0000-0066</dim>",
     );
     expect(vi.getTimerCount()).toBe(0);
   });

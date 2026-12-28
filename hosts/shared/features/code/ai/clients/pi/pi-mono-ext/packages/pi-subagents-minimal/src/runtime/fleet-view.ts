@@ -14,6 +14,8 @@ import {
   matchesKey,
   stripTerminalSequences,
   type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
@@ -367,6 +369,14 @@ export class FleetOverlayComponent implements Focusable {
   private lastRenderWidth = 100;
   private lastBodyLineCount = 0;
   private lastViewportHeight: number;
+  private leftPaneEndX = 0;
+  private rowSessionIds = new Map<number, string>();
+  private tabHitTargets: Array<{
+    y: number;
+    start: number;
+    end: number;
+    tab: OverlayTab;
+  }> = [];
   private readonly detailPageSize: number;
   private readonly debounceMs: number;
   private readonly unsubscribe: () => void;
@@ -734,6 +744,92 @@ export class FleetOverlayComponent implements Focusable {
     }
   }
 
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.steerMode || this.pendingAbortSessionId !== undefined) {
+      return undefined;
+    }
+
+    const items = this.source.listFleetSessions(this.context);
+    const selected = this.syncSelection(items);
+
+    if (event.type === "wheel") {
+      const delta = event.wheelDelta ?? 0;
+      if (delta === 0) return undefined;
+
+      if (this.leftPaneEndX === 0 || event.x > this.leftPaneEndX) {
+        if (delta < 0) {
+          this.scrollUp(-delta * 3);
+        } else {
+          this.scrollDown(delta * 3);
+        }
+        return { handled: true, render: true };
+      }
+
+      this.selectDelta(items, delta < 0 ? -1 : 1);
+      return { handled: true, render: true };
+    }
+
+    if (
+      (event.type === "press" || event.type === "click") &&
+      event.button === "left"
+    ) {
+      if (event.x < this.leftPaneEndX && this.rowSessionIds.has(event.y)) {
+        const sessionId = this.rowSessionIds.get(event.y)!;
+        const target = items.find((item) => item.session_id === sessionId);
+        if (!target) return undefined;
+
+        if (event.type === "press") {
+          if (target.session_id !== this.selectedSessionId) {
+            this.selectedSessionId = target.session_id;
+            this.follow = this.defaultFollowFor(target);
+            this.scrollOffset = 0;
+            this.statusMessage = undefined;
+          }
+          this.pendingAbortSessionId = undefined;
+          this.requestRender();
+          return { handled: true, render: true };
+        }
+
+        if (target.session_id !== this.selectedSessionId) {
+          this.selectedSessionId = target.session_id;
+          this.follow = this.defaultFollowFor(target);
+          this.scrollOffset = 0;
+          this.statusMessage = undefined;
+        }
+        if (
+          (event.clickCount ?? 1) >= 2 ||
+          (this.isNarrow() && this.narrowPane === "list")
+        ) {
+          if (this.isNarrow() && this.narrowPane === "list") {
+            this.narrowPane = "detail";
+          } else {
+            this.zoomed = !this.zoomed;
+          }
+          this.requestRender();
+          return { handled: true, render: true };
+        }
+        return { handled: true, render: false };
+      }
+
+      if (event.type === "press") {
+        const hitTab = this.tabHitTargets.find(
+          (t) => event.y === t.y && event.x >= t.start && event.x < t.end,
+        );
+        if (hitTab) {
+          if (this.activeTab !== hitTab.tab) {
+            this.activeTab = hitTab.tab;
+            this.follow = this.defaultFollowFor(selected);
+            this.scrollOffset = 0;
+          }
+          this.requestRender();
+          return { handled: true, render: true };
+        }
+      }
+    }
+
+    return undefined;
+  }
+
   private handleSteerInput(data: string): void {
     if (isKey(data, "escape")) {
       this.steerMode = false;
@@ -817,7 +913,7 @@ export class FleetOverlayComponent implements Focusable {
     isSelected: boolean,
     width: number,
   ): string {
-    const cursor = isSelected ? safeFg(this.theme, "accent", "❯") : " ";
+    const cursor = isSelected ? safeFg(this.theme, "accent", "▸") : " ";
     const icon = safeFg(
       this.theme,
       STATUS_COLORS[item.status],
@@ -840,6 +936,8 @@ export class FleetOverlayComponent implements Focusable {
   private renderDetailPane(
     item: FleetSessionItem | undefined,
     width: number,
+    detailStartX: number,
+    detailStartY: number,
     maxTotalLines?: number,
   ): string[] {
     if (!item) {
@@ -881,14 +979,44 @@ export class FleetOverlayComponent implements Focusable {
     lines.push(pad(metaLine, width));
 
     // Tabs bar
+    const outputTabLabel =
+      this.activeTab === "output" ? "[1:Output]" : " 1:Output ";
+    const activityTabLabel =
+      this.activeTab === "activity" ? "[2:Activity]" : " 2:Activity ";
     const outputTab =
       this.activeTab === "output"
-        ? safeFg(this.theme, "accent", safeBold(this.theme, "[1:Output]"))
-        : safeFg(this.theme, "dim", " 1:Output ");
+        ? safeFg(this.theme, "accent", safeBold(this.theme, outputTabLabel))
+        : safeFg(this.theme, "dim", outputTabLabel);
     const activityTab =
       this.activeTab === "activity"
-        ? safeFg(this.theme, "accent", safeBold(this.theme, "[2:Activity]"))
-        : safeFg(this.theme, "dim", " 2:Activity ");
+        ? safeFg(this.theme, "accent", safeBold(this.theme, activityTabLabel))
+        : safeFg(this.theme, "dim", activityTabLabel);
+    if (maxTotalLines === undefined || lines.length < maxTotalLines) {
+      const tabsY = detailStartY + lines.length;
+      const detailEndX = detailStartX + width;
+      const outputWidth = visibleWidth(outputTabLabel);
+      const activityWidth = visibleWidth(activityTabLabel);
+      const outputStart = detailStartX;
+      const outputEnd = Math.min(detailEndX, outputStart + outputWidth);
+      if (outputEnd > outputStart) {
+        this.tabHitTargets.push({
+          y: tabsY,
+          start: outputStart,
+          end: outputEnd,
+          tab: "output",
+        });
+      }
+      const activityStart = detailStartX + outputWidth + 1;
+      const activityEnd = Math.min(detailEndX, activityStart + activityWidth);
+      if (activityEnd > activityStart) {
+        this.tabHitTargets.push({
+          y: tabsY,
+          start: activityStart,
+          end: activityEnd,
+          tab: "activity",
+        });
+      }
+    }
     const followIndicator = this.follow
       ? safeFg(this.theme, "accent", "follow:on")
       : safeFg(this.theme, "dim", "follow:off");
@@ -1048,6 +1176,10 @@ export class FleetOverlayComponent implements Focusable {
   }
 
   render(width: number): string[] {
+    this.leftPaneEndX = 0;
+    this.rowSessionIds.clear();
+    this.tabHitTargets = [];
+
     if (!Number.isFinite(width) || width <= 0) return [];
     const safeWidth = Math.max(24, Math.floor(width));
     this.lastRenderWidth = safeWidth;
@@ -1092,6 +1224,7 @@ export class FleetOverlayComponent implements Focusable {
       pad(title, innerWidth),
       safeFg(this.theme, "border", "─".repeat(innerWidth)),
     ];
+    const bodyStartY = 1 + contentLines.length;
 
     if (items.length === 0) {
       this.lastBodyLineCount = 0;
@@ -1102,20 +1235,36 @@ export class FleetOverlayComponent implements Focusable {
         ),
       );
     } else if (this.zoomed) {
+      this.leftPaneEndX = 0;
       contentLines.push(
-        ...this.renderDetailPane(selected, innerWidth, maxBodyAreaHeight),
+        ...this.renderDetailPane(
+          selected,
+          innerWidth,
+          1,
+          bodyStartY,
+          maxBodyAreaHeight,
+        ),
       );
     } else if (innerWidth < WIDE_SPLIT_MIN_INNER_WIDTH) {
       if (this.narrowPane === "detail") {
+        this.leftPaneEndX = 0;
         contentLines.push(
-          ...this.renderDetailPane(selected, innerWidth, maxBodyAreaHeight),
+          ...this.renderDetailPane(
+            selected,
+            innerWidth,
+            1,
+            bodyStartY,
+            maxBodyAreaHeight,
+          ),
         );
       } else {
+        this.leftPaneEndX = safeWidth;
         const visibleItems =
           maxBodyAreaHeight !== undefined
             ? sliceWindow(items, selectedIdx, maxBodyAreaHeight)
             : items;
         for (const item of visibleItems) {
+          this.rowSessionIds.set(1 + contentLines.length, item.session_id);
           contentLines.push(
             this.renderMasterRow(
               item,
@@ -1132,13 +1281,20 @@ export class FleetOverlayComponent implements Focusable {
         Math.min(36, Math.floor(innerWidth * 0.34)),
       );
       const rightWidth = innerWidth - leftWidth - 3;
+      this.leftPaneEndX = 1 + leftWidth + 1;
+      const detailStartX = 1 + leftWidth + 3;
       const detailLines = this.renderDetailPane(
         selected,
         rightWidth,
+        detailStartX,
+        bodyStartY,
         maxBodyAreaHeight,
       );
       const masterMaxRows = maxBodyAreaHeight ?? detailLines.length;
       const visibleItems = sliceWindow(items, selectedIdx, masterMaxRows);
+      for (let i = 0; i < visibleItems.length; i++) {
+        this.rowSessionIds.set(bodyStartY + i, visibleItems[i].session_id);
+      }
       const leftLines = visibleItems.map((item) =>
         this.renderMasterRow(
           item,
@@ -1182,6 +1338,7 @@ export class FleetPickerComponent implements Focusable {
   private selectedSessionId: string | undefined;
   private pendingAbortSessionId: string | undefined;
   private statusMessage: string | undefined;
+  private rowSessionIds = new Map<number, string>();
 
   private readonly debounceMs: number;
   private readonly maxVisibleRows: number;
@@ -1382,7 +1539,56 @@ export class FleetPickerComponent implements Focusable {
     }
   }
 
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.pendingAbortSessionId !== undefined) {
+      return undefined;
+    }
+
+    if (event.type === "wheel") {
+      const delta = event.wheelDelta ?? 0;
+      if (delta === 0) return undefined;
+      const items = this.source.listFleetSessions(this.context);
+      this.syncSelection(items);
+      if (items.length > 0) {
+        const idx = Math.max(
+          0,
+          items.findIndex((item) => item.session_id === this.selectedSessionId),
+        );
+        const step = delta < 0 ? -1 : 1;
+        this.selectedSessionId =
+          items[Math.max(0, Math.min(items.length - 1, idx + step))].session_id;
+        this.statusMessage = undefined;
+      }
+      this.requestRender();
+      return { handled: true, render: true };
+    }
+
+    if (
+      (event.type === "press" || event.type === "click") &&
+      event.button === "left" &&
+      this.rowSessionIds.has(event.y)
+    ) {
+      const sessionId = this.rowSessionIds.get(event.y)!;
+      const items = this.source.listFleetSessions(this.context);
+      const target = items.find((item) => item.session_id === sessionId);
+      if (!target) return undefined;
+
+      this.selectedSessionId = target.session_id;
+      this.statusMessage = undefined;
+      if (event.type === "press") {
+        this.requestRender();
+        return { handled: true, render: true };
+      }
+
+      this.finish({ action: "open", sessionId: target.session_id });
+      return { handled: true, render: false };
+    }
+
+    return undefined;
+  }
+
   render(width: number): string[] {
+    this.rowSessionIds.clear();
     if (!Number.isFinite(width) || width <= 0) return [];
     const safeWidth = Math.max(24, Math.floor(width));
     const innerWidth = safeWidth - 2;
@@ -1420,8 +1626,9 @@ export class FleetPickerComponent implements Focusable {
       );
       const visible = items.slice(start, start + this.maxVisibleRows);
       for (const item of visible) {
+        this.rowSessionIds.set(1 + lines.length, item.session_id);
         const isSelected = item.session_id === selected?.session_id;
-        const cursor = isSelected ? safeFg(this.theme, "accent", "❯") : " ";
+        const cursor = isSelected ? safeFg(this.theme, "accent", "▸") : " ";
         const icon = safeFg(
           this.theme,
           STATUS_COLORS[item.status],

@@ -41,9 +41,9 @@ const ESC = String.fromCharCode(27);
 const LF = String.fromCharCode(10);
 
 describe("subagent_list Agent List rendering", () => {
-  it("hides the default tool call row", () => {
+  it("renders the standardized subagents list tool call row", () => {
     const call = listTool().renderCall!({} as any, theme, {} as any);
-    expect(call.render(200)).toEqual([]);
+    expect(rendered(call)).toBe("<toolTitle>subagents list</toolTitle>");
   });
 
   it("renders the exact collapsed and expanded shape", () => {

@@ -97,7 +97,7 @@ describe("subagent_output Agent Output rendering", () => {
     );
   }
 
-  it("renders completed output as a compact row with expandable sanitized output", () => {
+  it("keeps completed output quiet when collapsed and shows sanitized output when expanded", () => {
     expect(
       render(
         {
@@ -107,19 +107,17 @@ describe("subagent_output Agent Output rendering", () => {
         },
         false,
       ),
-    ).toBe(
-      "<success>❮</success> <toolTitle>Agent Output</toolTitle><dim> · reviewer</dim>",
+    ).toBe("");
+    const expanded = render(
+      {
+        agent: "reviewer",
+        status: "completed",
+        output: "answer\n\u001b[31msafe",
+      },
+      true,
     );
-    expect(
-      render(
-        {
-          agent: "reviewer",
-          status: "completed",
-          output: "answer\n\u001b[31msafe",
-        },
-        true,
-      ),
-    ).toContain("safe</toolOutput>");
+    expect(expanded).toContain("safe</toolOutput>");
+    expect(expanded).not.toMatch(/[❯❮]/);
   });
 
   it("renders terminal errors and bare statuses safely", () => {
