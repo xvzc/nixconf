@@ -1,10 +1,10 @@
 { ctx, ... }:
 {
-  # nixpkgs.overlays = [
-  #   (final: prev: {
-  #     neovim-unwrapped = final.mv.tip.neovim-unwrapped;
-  #   })
-  # ];
+  nixpkgs.overlays = [
+    (final: _prev: {
+      wrapNeovimUnstable = final.mv.tip.wrapNeovimUnstable;
+    })
+  ];
 
   hm.users.default =
     {

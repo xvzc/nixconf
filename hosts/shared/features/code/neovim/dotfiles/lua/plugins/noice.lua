@@ -1,3 +1,5 @@
+local shared = require("shared")
+
 require("noice").setup({
   routes = {
     {
@@ -48,6 +50,14 @@ require("noice").setup({
     },
     split = {
       height = 30,
+    },
+    -- LSP hover and signature help.
+    hover = {
+      border = {
+        style = shared.single_square_borders(),
+        padding = { 0, 0 },
+      },
+      position = { row = 2, col = 2 },
     },
   },
   lsp = {

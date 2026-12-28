@@ -105,32 +105,8 @@ vim.lsp.enable("ts_ls")
 -- ┌──────────────┐
 -- │ Integrations │
 -- └──────────────┘
-local border = {
-  { "┌", "FloatBorder" },
-  { "─", "FloatBorder" },
-  { "┐", "FloatBorder" },
-  { "│", "FloatBorder" },
-  { "┘", "FloatBorder" },
-  { "─", "FloatBorder" },
-  { "└", "FloatBorder" },
-  { "│", "FloatBorder" },
-}
-
-local handlers = vim.lsp.handlers
-
-handlers["textDocument/hover"] = vim.lsp.with(vim.lsp.handlers.hover, {
-  border = border,
-})
-
-handlers["textDocument/signatureHelp"] =
-  vim.lsp.with(vim.lsp.handlers.signature_help, {
-    border = border,
-  })
-
-handlers["textDocument/publishDiagnostics"] =
-  vim.lsp.with(vim.lsp.diagnostic.on_publish_diagnostics, {
-    update_in_insert = false,
-  })
+-- Hover and signature help floats are Noice's; their border is set in
+-- ./noice.lua.
 
 vim.diagnostic.config({
   float = {
