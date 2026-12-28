@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -377,5 +378,100 @@ test("write serialization keeps writes strictly ordered and refresh updates mtim
 		assert.equal(rec.state, "ended");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("registered Pi tools format renderCall labels cleanly", async () => {
+	const hooks = registerHooks({
+		resolve(specifier, context, nextResolve) {
+			if (specifier === "typebox" || specifier === "@earendil-works/pi-tui") {
+				return { shortCircuit: true, url: `mock:///${specifier}` };
+			}
+			return nextResolve(specifier, context);
+		},
+		load(url, context, nextLoad) {
+			if (url === "mock:///typebox") {
+				return {
+					shortCircuit: true,
+					format: "module",
+					source:
+						"export const Type = { Object: (v) => v, String: (v) => v, Optional: (v) => v, Boolean: (v) => v };",
+				};
+			}
+			if (url === "mock:///@earendil-works/pi-tui") {
+				return {
+					shortCircuit: true,
+					format: "module",
+					source:
+						"export class Text { constructor(text, paddingX = 0, paddingY = 0) { this.text = text; this.paddingX = paddingX; this.paddingY = paddingY; } render() { return [this.text]; } }",
+				};
+			}
+			return nextLoad(url, context);
+		},
+	});
+
+	try {
+		const { default: registerExtension } = await import("./index.ts");
+		type RenderedText = { text: string; paddingX: number; paddingY: number; render: () => string[] };
+		type ThemeStub = { fg: (color: string, text: string) => string; bold: (text: string) => string };
+		type RegisteredTool = {
+			name: string;
+			renderCall?: (args: Record<string, unknown> | undefined, theme: ThemeStub) => RenderedText;
+		};
+
+		const tools = new Map<string, RegisteredTool>();
+		registerExtension({
+			on() {},
+			registerTool(tool: RegisteredTool) {
+				tools.set(tool.name, tool);
+			},
+			sendMessage() {},
+			getSessionName() {
+				return "";
+			},
+			setSessionName() {},
+		} as never);
+
+		assert.deepEqual([...tools.keys()], ["agent_mesh_agents", "agent_mesh_send", "agent_mesh_inbox"]);
+
+		const plainTheme: ThemeStub = {
+			fg: (_color, text) => text,
+			bold: (text) => text,
+		};
+		const styledTheme: ThemeStub = {
+			fg: (color, text) => `<${color}>${text}</${color}>`,
+			bold: (text) => `<b>${text}</b>`,
+		};
+
+		const agentsTool = tools.get("agent_mesh_agents")!;
+		const sendTool = tools.get("agent_mesh_send")!;
+		const inboxTool = tools.get("agent_mesh_inbox")!;
+
+		const agentsPlain = agentsTool.renderCall!({}, plainTheme);
+		assert.deepEqual(agentsPlain.render(), ["agent_mesh list"]);
+		assert.equal(agentsPlain.paddingX, 0);
+		assert.equal(agentsPlain.paddingY, 0);
+		assert.deepEqual(agentsTool.renderCall!({}, styledTheme).render(), ["<toolTitle><b>agent_mesh list</b></toolTitle>"]);
+
+		const sendWithTargetPlain = sendTool.renderCall!({ to: "mac-01/agent-1" }, plainTheme);
+		assert.deepEqual(sendWithTargetPlain.render(), ["agent_mesh send mac-01/agent-1"]);
+		assert.equal(sendWithTargetPlain.paddingX, 0);
+		assert.equal(sendWithTargetPlain.paddingY, 0);
+		assert.deepEqual(sendTool.renderCall!({ to: "mac-01/agent-1" }, styledTheme).render(), [
+			"<toolTitle><b>agent_mesh send</b></toolTitle><dim> mac-01/agent-1</dim>",
+		]);
+
+		assert.deepEqual(sendTool.renderCall!({}, plainTheme).render(), ["agent_mesh send"]);
+		assert.deepEqual(sendTool.renderCall!(undefined, styledTheme).render(), [
+			"<toolTitle><b>agent_mesh send</b></toolTitle>",
+		]);
+
+		const inboxPlain = inboxTool.renderCall!({}, plainTheme);
+		assert.deepEqual(inboxPlain.render(), ["agent_mesh inbox"]);
+		assert.equal(inboxPlain.paddingX, 0);
+		assert.equal(inboxPlain.paddingY, 0);
+		assert.deepEqual(inboxTool.renderCall!({}, styledTheme).render(), ["<toolTitle><b>agent_mesh inbox</b></toolTitle>"]);
+	} finally {
+		hooks.deregister();
 	}
 });
