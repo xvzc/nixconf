@@ -44,7 +44,7 @@ let
           explicitOnly = true;
         }
         {
-          id = "claude-opus-5-5";
+          id = "claude-opus-5-6";
           tags = ''
             reasoning, architecture, orchestration, review, debugging, coding,
             investigation, long-horizon
@@ -110,7 +110,7 @@ in
       programs.claude-code = {
         enable = true;
         settings = {
-          model = "claude-opus-5-5";
+          model = "claude-opus-5-6";
           agent = "lead";
           defaultShell = "bash";
           includeCoAuthoredBy = false;

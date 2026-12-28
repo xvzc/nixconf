@@ -7,9 +7,11 @@ in
   imports = [
     ./clients/claude
     ./herdr.nix
+    ./t3code.nix
     ./clients/opencode
     ./agent-mesh
     ./clients/pi
+    ./clients/antigravity
   ];
 
   # ┌────────┐
@@ -17,7 +19,13 @@ in
   # └────────┘
   nixpkgs.overlays = [
     (final: prev: {
-      claude-code = final.mv.latest.claude-code;
+      # Ahead of multiverse: the release's own manifest (checksums of the
+      # compressed binaries), from
+      # https://downloads.claude.ai/claude-code-releases/<version>/manifest.zst.json.
+      # Drop the override once mv.latest has this version.
+      claude-code = final.mv.latest.claude-code.override {
+        manifest = lib.importJSON ./clients/claude/claude-code-manifest.zst.json;
+      };
       opencode = final.mv.tip.opencode;
     })
   ];
