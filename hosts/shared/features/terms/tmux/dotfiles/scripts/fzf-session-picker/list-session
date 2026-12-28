@@ -11,9 +11,9 @@
 #   "lookupDirs": ["~/personal"],
 #   "named": {
 #     "main": { "root": "~" },
-#     "pi": {
-#       "root": "~/.config/pi",
-#       "env": { "PI_CODING_AGENT_DIR": "~/.config/pi/agent" }
+#     "nvim": {
+#       "root": "~/.config/nvim",
+#       "env": { "NVIM_APPNAME": "nvim" }
 #     }
 #   }
 # }

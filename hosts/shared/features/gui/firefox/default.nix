@@ -37,10 +37,7 @@ lib.optionalAttrs ctx.isDarwin {
 
       programs.firefox = {
         enable = true;
-        # No built-in VPN (IP Protection), nor its toolbar button. A policy, so
-        # Mozilla's remote rollouts (Nimbus) cannot turn it back on.
         policies = {
-          IPProtectionAvailable = false;
           # Versions come from Nix; the app cannot update itself in the store.
           DisableAppUpdate = true;
           # Installed from addons.mozilla.org, latest version, in every

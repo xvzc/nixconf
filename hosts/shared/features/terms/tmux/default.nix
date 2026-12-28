@@ -51,13 +51,6 @@
               NVIM_APPNAME = "nvim";
             };
           };
-
-          pi = {
-            root = "~/.config/pi";
-            env = {
-              PI_CODING_AGENT_DIR = "~/.config/pi/agent";
-            };
-          };
         };
       };
 
