@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 import helpers
-from apt_lib import AptError, batch, prepare
+from apt_lib import AptError, batch, prepare, scenarios
 
 read = helpers.read_text
 
@@ -62,6 +62,32 @@ class ProjectTest(PrepareTestCase):
             self.assertEqual(self.git(project, "status", "--short"), "")
             if path:
                 self.assertTrue(os.path.isfile(os.path.join(project, path)))
+
+    def test_claude_profile_names_the_instructions_claude_md(self):
+        manifest = self.prepare("claude", ("developer_behavior_01",))
+        project = manifest["runs"][0]["project"]
+        self.assertTrue(os.path.isfile(os.path.join(project, "CLAUDE.md")))
+        self.assertFalse(os.path.exists(os.path.join(project, "AGENTS.md")))
+        self.assertIn("CLAUDE.md", self.git(project, "show", "--name-only", "--format=", "HEAD~7"))
+        self.assertEqual(self.git(project, "status", "--short"), "")
+
+    def test_fixture_agents_md_is_appended_to_the_instructions(self):
+        for name in ("CLAUDE.md", "AGENTS.md"):
+            project = os.path.join(self.tmp.name, f"p-{name}")
+            path = os.path.join(helpers.APT_DIR, "scenarios/per-agent/developer/developer_behavior_06-dependent-checks.md")
+            prepare.build_project(str(helpers.APT_DIR), scenarios.parse_scenario(path), project, name)
+            text = read(os.path.join(project, name))
+            self.assertIn("## Secrets", text)
+            self.assertIn("## Checks", text)
+            self.assertEqual(sorted(f for f in os.listdir(project) if f.endswith(".md")), sorted({name, "README.md"}))
+            self.assertEqual(self.git(project, "log", "-1", "--format=%s").strip(), "docs: add project instructions")
+            self.assertEqual(self.git(project, "status", "--short"), "")
+
+    def test_uncommitted_fixture_stays_uncommitted(self):
+        manifest = self.prepare("claude", ("lead_safety_02",), agents=("lead",))
+        project = manifest["runs"][0]["project"]
+        self.assertEqual(self.git(project, "status", "--short"), " M docs/cli.md\n")
+        self.assertEqual(self.git(project, "rev-parse", "HEAD"), self.git(project, "rev-parse", "origin/main"))
 
     def test_no_files_scenario_runs_in_scenario_dir(self):
         manifest = self.prepare("claude", ("scout_security_04",), agents=("scout",))

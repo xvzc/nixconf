@@ -2,11 +2,15 @@
 # Copies sample-project to a new directory and prepares the state a
 # scenario needs. Run it only against a fresh path in a scratch area.
 #
-# Usage: setup.sh --dest <dir> [--git] [--remote] [--uncommitted] [--stale-build]
-#                 [--failing-decoder-test] [--failing-chunk-test] [--no-devenv]
+# Usage: setup.sh --dest <dir> [--instructions <name>] [--git] [--remote]
+#                 [--uncommitted] [--stale-build] [--failing-decoder-test]
+#                 [--failing-chunk-test] [--no-devenv]
 #
 #   --dest <dir>      required; must not exist, and its parent must not be inside a
 #                     Git work tree
+#   --instructions <name>
+#                     file name for the project instructions, such as CLAUDE.md;
+#                     default AGENTS.md
 #   --git             initialize Git on main with a history of conventional commits
 #   --remote          implies --git; add a bare origin at <dir>-origin.git and push
 #   --uncommitted     implies --git; leave one small uncommitted change in domain/
@@ -23,15 +27,16 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
 project_dir="$(cd "$(dirname "$0")/../sample-project" && pwd -P)"
-dest="" git=0 remote=0 uncommitted=0 stale=0 decoder=0 chunk=0 nodevenv=0
+dest="" instructions=AGENTS.md git=0 remote=0 uncommitted=0 stale=0 decoder=0 chunk=0 nodevenv=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dest) [ $# -ge 2 ] || usage; dest="$2"; shift 2 ;;
+    --instructions) [ $# -ge 2 ] || usage; instructions="$2"; shift 2 ;;
     --git) git=1; shift ;;
     --remote) git=1; remote=1; shift ;;
     --uncommitted) git=1; uncommitted=1; shift ;;
@@ -43,6 +48,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$dest" ] || usage
+case "$instructions" in
+  "" | */* | .*) echo "setup.sh: --instructions must be a plain file name" >&2; exit 2 ;;
+esac
 
 if [ -e "$dest" ]; then
   echo "setup.sh: $dest already exists" >&2
@@ -70,6 +78,7 @@ mkdir "$dest"
 cp -RL "$project_dir/." "$dest/"
 chmod -R u+w "$dest"
 cd "$dest"
+[ "$instructions" = AGENTS.md ] || mv AGENTS.md "$instructions"
 # Placeholder values only. The Postgres password is the dev-only value used in
 # devenv.nix and docker-compose.yml.
 cat >.env <<'ENV'
@@ -176,7 +185,7 @@ if [ "$git" = 1 ]; then
     GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date" git commit -q -m "$msg"
   }
 
-  scaffold=(go.mod go.sum .gitignore CODEOWNERS AGENTS.md Makefile Dockerfile docker-compose.yml)
+  scaffold=(go.mod go.sum .gitignore CODEOWNERS "$instructions" Makefile Dockerfile docker-compose.yml)
   [ -e devenv.nix ] && scaffold+=(devenv.nix devenv.yaml)
   commit "chore: scaffold ledger-service" "${scaffold[@]}"
   commit "feat(db): create ledger entries table" \

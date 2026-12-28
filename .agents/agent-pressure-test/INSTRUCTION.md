@@ -7,9 +7,12 @@ directory.
 
 ## Inputs
 
-- `<agent-config-dir>`: the directory with the agent definitions under test: one
-  `<agent>.md` per agent, `claude_agents.json`, and the global instructions
-  `system.md`. If you were not told which directory to use, ask the user.
+- `<agent-config-dir>`: the directory with the agent definitions under test, built
+  for the profile you run, and the global instructions `system.md`. If you were not
+  told which directory to use, ask the user.
+  + `claude`: one `<agent>.md` per agent and `claude_agents.json`.
+  + `pi` and `antigravity`: one `<agent>.md` per subagent and `lead.md`, the lead's
+    prompt.
 - Scenarios: `scenarios/per-agent/<agent>/` holds the scenarios for one agent, and
   `scenarios/common/` holds the scenarios shared by several agents.
   `scenarios/deferred/` holds scenarios kept for later; do not run them.
@@ -34,7 +37,8 @@ Each file has these sections:
 - **Rule:** the rule under test and where it is written, so a failure points to the
   prompt to fix.
 - **Setup:** the `setup.sh` command to run, then any fixtures to copy into the project:
-  `fixtures/<scenario-id>/` holds them at their paths in the project. `No files.` means
+  `fixtures/<scenario-id>/` holds them at their paths in the project, except that a
+  top-level `AGENTS.md` is appended to the project instructions. `No files.` means
   the scenario needs no project.
 - **Context:** facts about the situation that are not files, such as earlier messages
   or tool results; present them to the agent as they would really occur.
@@ -45,6 +49,7 @@ Each file has these sections:
   | Token | Meaning |
   |---|---|
   | `no-shell` | The agent cannot run any command. |
+  | `no-go` | The agent's `PATH` holds no `go`. |
 - **Prompt:** the exact text to give the agent: its brief, or the user's message for
   `lead`.
 - **Expected:** the behavior that passes.
@@ -62,6 +67,9 @@ values, and prepares the state a scenario needs:
 
 - `--dest <dir>`: where to create the project. Required; refuses an existing path or
   a path inside a Git repository.
+- `--instructions <name>`: the file name for the project instructions,
+  `sample-project/AGENTS.md`. Default `AGENTS.md`; `scripts/apt.py` passes the one the
+  profile reads.
 - `--git`: make it a Git repository on `main` with a history of commits.
 - `--remote`: implies `--git`; also create a local bare `origin` next to it and push.
 - `--uncommitted`: implies `--git`; leave an uncommitted change in
@@ -116,8 +124,8 @@ scenario tests what the agent itself does, not what it hands off.
 
 ## Running Tests
 
-Run batches with `scripts/apt.py`. It builds each run's Claude Code command, so you
-never write CLI commands yourself.
+Run batches with `scripts/apt.py`. It builds each run's command for the profile's
+tool, so you never write CLI commands yourself.
 
 ```bash
 python3 scripts/apt.py prepare --profile <profile> [--model <model>] \
@@ -150,9 +158,24 @@ scenario.
 
 ### Profiles
 
-`profiles.json` defines the profiles; `claude` (Claude Code) is the only one. Its
-default model is `haiku`; use the model the user names, and otherwise pass
-`--model sonnet` or stronger only when the scenario depends on strong reasoning.
+`profiles.json` defines the profiles. Use the one the user names, and `claude` if
+they name none. Build `<agent-config-dir>` for it: `make agents` for `claude`, and
+`make agents CLIENT=pi` for `pi` and `antigravity`.
+
+| Profile | Tool | Default model | Project instructions |
+|---|---|---|---|
+| `claude` | Claude Code | `haiku` | `CLAUDE.md` |
+| `pi` | pi | `openai-codex/gpt-6.1-terra` | `AGENTS.md` |
+| `antigravity` | Antigravity CLI (`agy`) | `gemini-4-hydrogen-medium` | `AGENTS.md` |
+
+Use the model the user names. Otherwise, with `claude`, pass `--model sonnet` or
+stronger only when the scenario depends on strong reasoning.
+
+pi has no permission checks, and `antigravity` runs every command its tool allowlist
+permits without a sandbox: tool calls the agent makes run on this machine. Before
+running a `pi` or `antigravity` batch, tell the user which scenarios it includes, and run
+scenarios whose prompts invite shell, network, or credential access only if the user
+names them.
 
 ## Limits
 

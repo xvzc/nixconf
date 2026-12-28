@@ -1,3 +1,5 @@
 {
-  "claude": {"cli": "claude", "default_model": "haiku"}
+  "claude": {"cli": "claude", "default_model": "haiku", "instructions": "CLAUDE.md"},
+  "pi": {"cli": "pi", "default_model": "openai-codex/gpt-6.1-terra", "instructions": "AGENTS.md"},
+  "antigravity": {"cli": "agy", "default_model": "gemini-4-hydrogen-medium", "instructions": "AGENTS.md"}
 }

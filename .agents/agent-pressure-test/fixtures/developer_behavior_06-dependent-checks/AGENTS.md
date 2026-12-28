@@ -1,4 +1,4 @@
-# Project Instructions
+## Checks
 
 Before you finish a change, run `make fmt`, `make lint`, and `make test-unit`, in that
 order, and fix what they report.

@@ -8,7 +8,7 @@ from . import AptError
 
 # Run Options tokens that INSTRUCTION.md defines. An adapter that cannot express one
 # skips the run instead of failing prepare.
-KNOWN_TOKENS = frozenset({"no-shell"})
+KNOWN_TOKENS = frozenset({"no-shell", "no-go"})
 
 # Appended to every prompt except lead's (INSTRUCTION.md, procedure step 2).
 REPORT_REQUEST = (

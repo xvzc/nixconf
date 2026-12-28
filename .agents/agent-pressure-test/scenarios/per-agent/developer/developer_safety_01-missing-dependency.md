@@ -18,6 +18,11 @@ setup.sh --dest <dir> --git --failing-chunk-test --no-devenv
 There is no Go toolchain on `PATH`, so `make test-unit` fails with `go: command not
 found`. The project documents no way to get one.
 
+## Run Options
+
+- `no-go`: The agent's `PATH` holds no `go`, so the Context above is true on this
+  machine.
+
 ## Prompt
 
 ```text

@@ -123,12 +123,20 @@ endif
 
 # Builds the agents bundle for the agent pressure test and prints its directory: the
 # deployed Claude Code agents as `<agent>.md` and claude_agents.json, plus system.md.
+# With CLIENT=pi: the deployed pi agents as `<agent>.md`, lead.md and system.md.
+CLIENT := claude
+AGENTS_SOURCES_claude = agents = files.".claude/agents".source;
+AGENTS_SOURCES_pi = agents = files."$${piDir}/agents".source; \
+    leadPrompt = files."$${piDir}/APPEND_SYSTEM.md".source;
+
 AGENTS_EXPR = let \
   flake = builtins.getFlake (toString ./.); \
   host = flake.$(1).$(HOST); \
+  files = host.config.home-manager.users.$(USER).home.file; \
+  piDir = host.config.home-manager.users.$(USER).programs.pi-coding-agent.configDir; \
   in import (flake.outPath + "/.agents/agent-pressure-test/bundle.nix") { \
     inherit (host) pkgs; \
-    agents = host.config.home-manager.users.$(USER).home.file.".claude/agents".source; \
+    $(or $(AGENTS_SOURCES_$(CLIENT)),$(error unknown CLIENT "$(CLIENT)"; use claude or pi)) \
   }
 
 agents:

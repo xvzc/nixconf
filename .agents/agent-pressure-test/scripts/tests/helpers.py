@@ -19,6 +19,18 @@ def make_bundle(directory):
     return directory
 
 
+def make_pi_bundle(directory):
+    """A fake pi bundle with the same file layout as `make agents CLIENT=pi` output."""
+    directory = pathlib.Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in ("architect", "developer", "documenter", "reviewer", "scout"):
+        tools = "tools:\n  - read\n  - bash\n" if name == "reviewer" else ""
+        (directory / f"{name}.md").write_text(f"---\nname: {name}\n{tools}---\n\n{name} prompt\n")
+    (directory / "lead.md").write_text("lead prompt\n")
+    (directory / "system.md").write_text("global instructions\n")
+    return directory
+
+
 def read_text(path):
     with open(path) as f:
         return f.read()

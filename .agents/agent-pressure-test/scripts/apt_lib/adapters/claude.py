@@ -1,6 +1,6 @@
 """Claude Code adapter."""
 
-from .. import AptError
+from .. import AptError, batch
 from . import Adapter, Job, failure_status, read_events, text_before_status, tool_call
 
 
@@ -12,6 +12,15 @@ class ClaudeAdapter(Adapter):
         for name in ("claude_agents.json", "system.md"):
             if not (self.bundle / name).is_file():
                 raise AptError(f"bundle {self.bundle} has no {name}")
+
+    def check_agents(self, agents):
+        key = "claude_agents.json"
+        path = self.bundle / key
+        if not path.is_file():
+            raise AptError(f"bundle {self.bundle} has no {key}")
+        missing = sorted(set(agents) - set(batch.read_json(path)))
+        if missing:
+            raise AptError(f"{key} does not define agent(s): {', '.join(missing)}")
 
     def make_job(self, spec):
         disallowed = ["Agent", "Monitor"] + (["Bash"] if "no-shell" in spec.tokens else [])
