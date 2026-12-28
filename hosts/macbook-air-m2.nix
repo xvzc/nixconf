@@ -71,6 +71,7 @@ in
         nixos-vm-01 = vmGuest "10.111.0.10";
         nixos-vm-02 = vmGuest "10.111.0.11";
         freebsd-vm-01 = vmGuest "10.111.0.12";
+        windows-vm-01 = vmGuest "10.111.0.13";
       };
     }
     # ┏━━━━━━━━━┓

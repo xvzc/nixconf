@@ -1,5 +1,6 @@
-# Builds, per guest: the downloaded image and its seed ISO (`image` guests) and
-# the domain XML; and the networks' XML. ./vm-guest.nix applies them.
+# Builds, per guest: the downloaded image and its seed ISO (`image` guests;
+# for a `windows` image, its installation ISO and setup ISO) and the domain
+# XML; and the networks' XML. ./vm-guest.nix applies them.
 {
   config,
   lib,
@@ -11,6 +12,14 @@ let
   images = import ./images.nix;
   yaml = pkgs.formats.yaml { };
   inherit (import ./lib.nix { inherit lib; }) mkUuid macOn;
+  mkWindowsSetup = import ./windows {
+    inherit
+      lib
+      pkgs
+      cfg
+      macOn
+      ;
+  };
 
   # NoCloud seed, read by FreeBSD's nuageinit on the first boot only (the image
   # has a /firstboot marker). A new seed needs a new disk: `vm-guest reinstall`.
@@ -85,42 +94,82 @@ let
     name: g:
     let
       fromImage = g.image != null;
+      imageInfo = if fromImage then images.${g.image}.${g.arch} else null;
+      windows = fromImage && imageInfo.kind == "windows";
       disk = "${cfg.stateDir}/${name}.qcow2";
-      seed = if fromImage then mkSeed name g else null;
-      cdrom = lib.optionalString fromImage ''
+      seed =
+        if windows then
+          mkWindowsSetup name g
+        else if fromImage then
+          mkSeed name g
+        else
+          null;
+      # A read-only ISO in the store: libvirt must not relabel it.
+      cdrom = file: dev: extra: ''
         <disk type="file" device="cdrom">
           <driver name="qemu" type="raw"/>
-          <source file="${seed}">
+          <source file="${file}">
             <seclabel model="dac" relabel="no"/>
           </source>
-          <target dev="sda" bus="sata"/>
+          <target dev="${dev}" bus="sata"/>
           <readonly/>
+          ${extra}
         </disk>'';
+      # Windows has drivers for neither virtio disks nor virtio NICs: SATA
+      # and e1000e instead, and the disk first, then the installation ISO,
+      # which a blank disk falls through to.
+      diskXml =
+        if windows then
+          ''
+            <disk type="file" device="disk">
+              <driver name="qemu" type="qcow2" discard="unmap"/>
+              <source file="${disk}"/>
+              <target dev="sda" bus="sata"/>
+              <boot order="1"/>
+            </disk>
+            ${cdrom image "sdb" ''<boot order="2"/>''}
+            ${cdrom seed "sdc" ""}''
+        else
+          ''
+            <disk type="file" device="disk">
+              <driver name="qemu" type="qcow2" discard="unmap"/>
+              <source file="${disk}"/>
+              <target dev="vda" bus="virtio"/>
+            </disk>
+            ${lib.optionalString fromImage (cdrom seed "sda" "")}'';
       interface = i: ''
         <interface type="network">
           <source network="${i.network}"/>
           <mac address="${macOn name i.network}"/>
-          <model type="virtio"/>
+          <model type="${if windows then "e1000e" else "virtio"}"/>
         </interface>'';
       # In this order: libvirt gives them PCI slots in it.
       interfaces = lib.concatMapStringsSep "\n" interface g.interfaces;
+      image = if fromImage then pkgs.fetchurl { inherit (imageInfo) url sha256; } else null;
     in
     {
-      inherit disk seed;
+      inherit disk seed image;
       inherit (g) flake dependsOn;
       # How vm-guest creates the disk.
-      source = if fromImage then "image" else "flake";
+      source =
+        if windows then
+          "windows"
+        else if fromImage then
+          "image"
+        else
+          "flake";
       ip = g.sshAddress;
       # The other fixed addresses, for `vm-guest list`.
       otherIps = lib.remove g.sshAddress (lib.filter (ip: ip != null) (map (i: i.ip) g.interfaces));
       size = g.disk;
-      # `image`: downloaded here. `flake`: built from this flake by `vm-guest`,
-      # so the host's closure does not hold it.
-      image =
-        if fromImage then pkgs.fetchurl { inherit (images.${g.image}.${g.arch}) url sha256; } else null;
+      # `image` is downloaded here (for `windows`, the installation ISO).
+      # `flake`: built from this flake by `vm-guest`, so the host's closure
+      # does not hold it.
+      #
       # BIOS boot (the FreeBSD image also has an EFI partition, a flake's
-      # `images.qemu` is BIOS only), serial console only. The seed is in the
-      # store: libvirt must not relabel it.
+      # `images.qemu` is BIOS only, Windows Server needs no UEFI). A serial
+      # console; Windows also gets a display, on the host only, for `vm-guest
+      # console`, and Hyper-V enlightenments.
       domain = pkgs.writeText "${name}.xml" ''
         <domain type="kvm">
           <name>${name}</name>
@@ -129,25 +178,38 @@ let
           <vcpu>${toString g.cpu}</vcpu>
           <os>
             <type arch="${g.arch}" machine="q35">hvm</type>
-            <boot dev="hd"/>
+            ${lib.optionalString (!windows) ''<boot dev="hd"/>''}
           </os>
-          <features><acpi/><apic/></features>
+          ${
+            if windows then
+              ''<features><acpi/><apic/><hyperv mode="passthrough"/></features>''
+            else
+              "<features><acpi/><apic/></features>"
+          }
           <cpu mode="host-passthrough"/>
-          <clock offset="utc"/>
+          ${
+            if windows then
+              ''<clock offset="utc"><timer name="hypervclock" present="yes"/></clock>''
+            else
+              ''<clock offset="utc"/>''
+          }
           <on_poweroff>destroy</on_poweroff>
           <on_reboot>restart</on_reboot>
           <on_crash>destroy</on_crash>
           <devices>
-            <disk type="file" device="disk">
-              <driver name="qemu" type="qcow2" discard="unmap"/>
-              <source file="${disk}"/>
-              <target dev="vda" bus="virtio"/>
-            </disk>
-            ${cdrom}
+            ${diskXml}
             ${interfaces}
             <serial type="pty"><target port="0"/></serial>
             <console type="pty"><target type="serial" port="0"/></console>
-            <rng model="virtio"><backend model="random">/dev/urandom</backend></rng>
+            ${
+              if windows then
+                ''
+                  <graphics type="vnc" autoport="yes" listen="127.0.0.1"/>
+                  <video><model type="vga"/></video>
+                  <input type="tablet" bus="usb"/>''
+              else
+                ''<rng model="virtio"><backend model="random">/dev/urandom</backend></rng>''
+            }
           </devices>
         </domain>
       '';

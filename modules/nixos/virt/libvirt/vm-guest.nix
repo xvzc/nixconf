@@ -36,17 +36,21 @@ let
       Usage: vm-guest <command> [name]
 
         up       start, after the guests it depends on (returns once those
-                 answer ssh; ssh also waits for the guest itself)
-        down     shut down (forced after 60s)
+                 answer ssh; ssh also waits for the guest itself).
+                 Without a name: every guest
+        down     shut down (forced after 60s). Without a name: every guest
         list     show the guests, their state and fixed addresses
         ssh      start if needed, then ssh in (extra args go to ssh)
         reboot   reboot (asks the guest, like down)
         console  attach to the serial console (detach: Ctrl-])
+        screenshot [file]
+                 save the guest's screen (Windows: watch its install)
         reinstall
                  erase the disk and reinstall from the image; the next boot
                  is a first boot again. Asks first.
 
-      [name] may be omitted when there is one guest.
+      [name] may be omitted when there is one guest; up and down without
+      one act on all.
       USAGE
       }
 
@@ -86,7 +90,9 @@ let
         echo "''${qcow2[0]}"
       }
 
-      # The guest's disk, from its image, if it has none.
+      # The guest's disk, from its image, if it has none. A `windows` guest's
+      # is blank: it starts from the installation ISO, and is marked as
+      # installing until ssh answers.
       create_disk() {
         local name=$1
         [ -e "''${disk[$name]}" ] && return 0
@@ -95,15 +101,22 @@ let
         # Not for other users: it holds the guest's keys and test data.
         umask 007
         case ''${source[$name]} in
-          image) xz -dc "''${image[$name]}" >"$tmp" ;;
+          image)
+            xz -dc "''${image[$name]}" >"$tmp"
+            qemu-img resize -q "$tmp" "''${size[$name]}G"
+            ;;
           flake)
             src=$(build_nixos_image "$name")
             cp "$src" "$tmp"
             # Copied from the store, read-only.
             chmod u+w "$tmp"
+            qemu-img resize -q "$tmp" "''${size[$name]}G"
+            ;;
+          windows)
+            qemu-img create -q -f qcow2 "$tmp" "''${size[$name]}G"
+            : >"''${disk[$name]}.installing"
             ;;
         esac
-        qemu-img resize -q "$tmp" "''${size[$name]}G"
         mv "$tmp" "''${disk[$name]}"
       }
 
@@ -114,6 +127,10 @@ let
         local name=$1
         create_disk "$name"
         is_running "$name" || virsh start "$name" >/dev/null
+        if [ -e "''${disk[$name]}.installing" ]; then
+          echo "vm-guest: $name is installing Windows (about 30 min); vm-guest ssh waits for it," >&2
+          echo "          and vm-guest screenshot $name shows its screen" >&2
+        fi
       }
 
       # Start the guests $1 depends on, and wait for their ssh.
@@ -126,10 +143,38 @@ let
         done
       }
 
+      # Shut the running ones of the guests given down, together; those still
+      # running after 60s are forced off.
+      shut_down() {
+        local name running=()
+        for name in "$@"; do
+          if is_running "$name"; then
+            virsh shutdown "$name" >/dev/null
+            running+=("$name")
+          fi
+        done
+        for _ in $(seq 60); do
+          local left=()
+          for name in "''${running[@]}"; do
+            is_running "$name" && left+=("$name")
+          done
+          running=("''${left[@]}")
+          [ ''${#running[@]} -eq 0 ] && return 0
+          sleep 1
+        done
+        for name in "''${running[@]}"; do
+          echo "vm-guest: $name did not shut down; forcing it off" >&2
+          virsh destroy "$name" >/dev/null
+        done
+      }
+
       wait_ssh() {
-        local name=$1 i
-        for i in $(seq 180); do
+        local name=$1 i limit=180
+        # Windows Setup and the setup after it: ssh answers last.
+        [ -e "''${disk[$name]}.installing" ] && limit=3600
+        for i in $(seq "$limit"); do
           if timeout 1 bash -c ">/dev/tcp/''${ip[$name]}/22" 2>/dev/null; then
+            rm -f "''${disk[$name]}.installing"
             return 0
           fi
           [ "$i" = 1 ] && echo "vm-guest: waiting for ssh on $name (''${ip[$name]})" >&2
@@ -169,7 +214,7 @@ let
 
         local name
         for name in "''${guests[@]}"; do
-          if [ "''${source[$name]}" = image ]; then
+          if [ "''${source[$name]}" = image ] || [ "''${source[$name]}" = windows ]; then
             create_disk "$name"
           fi
           virsh define "''${domain[$name]}" >/dev/null
@@ -188,6 +233,20 @@ let
           exit
           ;;
         "" | -h | --help | help) usage; exit ;;
+        # Without a name: every guest, each after the ones it depends on.
+        up | down)
+          if [ $# -eq 0 ]; then
+            if [ "$cmd" = up ]; then
+              for g in "''${guests[@]}"; do
+                start_dependencies "$g"
+                start "$g"
+              done
+            else
+              shut_down "''${guests[@]}"
+            fi
+            exit
+          fi
+          ;;
       esac
 
       # The guest name, which may be omitted when there is one.
@@ -208,14 +267,7 @@ let
           start "$name"
           ;;
         down)
-          is_running "$name" || exit 0
-          virsh shutdown "$name" >/dev/null
-          for _ in $(seq 60); do
-            is_running "$name" || exit 0
-            sleep 1
-          done
-          echo "vm-guest: $name did not shut down; forcing it off" >&2
-          virsh destroy "$name" >/dev/null
+          shut_down "$name"
           ;;
         ssh)
           start_dependencies "$name"
@@ -224,7 +276,19 @@ let
           exec ssh "$name" "$@"
           ;;
         console)
+          if [ "''${source[$name]}" = windows ]; then
+            echo "vm-guest: $name's serial console is unused; see its screen with vm-guest screenshot $name" >&2
+          fi
           exec virsh console "$name"
+          ;;
+        screenshot)
+          if ! is_running "$name"; then
+            echo "vm-guest: $name is not running" >&2
+            exit 1
+          fi
+          # Without a file, virsh names it after the guest, the time and the
+          # image type QEMU gives; it says which.
+          virsh screenshot "$name" ''${1:+--file "$1"}
           ;;
         reboot)
           if ! is_running "$name"; then
@@ -244,7 +308,7 @@ let
             *) echo "vm-guest: cancelled" >&2; exit 1 ;;
           esac
           if is_running "$name"; then virsh destroy "$name" >/dev/null; fi
-          rm -f "''${disk[$name]}"
+          rm -f "''${disk[$name]}" "''${disk[$name]}.installing"
           create_disk "$name"
           echo "vm-guest: $name is reinstalled; start it with vm-guest up" >&2
           ;;
@@ -264,12 +328,13 @@ let
         #compdef vm-guest
         local -a commands guests
         commands=(
-          'up:start a guest'
-          'down:shut a guest down (forced after 60s)'
+          'up:start a guest (without one: all)'
+          'down:shut a guest down (without one: all)'
           'reboot:reboot a guest'
           'list:show the guests, their state and addresses'
           'ssh:start a guest if needed, then ssh in'
           'console:attach to the serial console'
+          'screenshot:save the screen as an image'
           'reinstall:erase the disk and reinstall from the image'
         )
         guests=(${lib.escapeShellArgs (lib.attrNames built.guests)})

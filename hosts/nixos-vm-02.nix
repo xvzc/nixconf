@@ -6,7 +6,7 @@
 {
   imports = [
     ./shared/nixos.nix
-    ./shared/vm.nix
+    ./shared/presets/vm.nix
     ./shared/presets/core.nix
     ../modules/nixos/virt/libvirt/netmode/nixos.nix
   ];
@@ -24,7 +24,6 @@
     iproute2
     iptables
     libpcap
-    mv.tip.devenv
     nftables
     tcpdump
   ];

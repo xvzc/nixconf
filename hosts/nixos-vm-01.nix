@@ -29,7 +29,7 @@ in
 {
   imports = [
     ./shared/nixos.nix
-    ./shared/vm.nix
+    ./shared/presets/vm.nix
   ];
 
   # For looking at what it serves: DNS64 answers and translated traffic.

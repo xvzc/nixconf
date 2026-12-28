@@ -1,7 +1,7 @@
 # `netmode` for a NixOS guest of ../ with a NIC on each of ./config.nix's
-# networks, named after it (hosts/shared/vm.nix): the command (./netmode.sh),
-# and the networkd and resolver settings it needs. The persisted mode is
-# applied at boot, dual stack by default.
+# networks, named after it (hosts/shared/presets/vm.nix): the command
+# (./netmode.sh), and the networkd and resolver settings it needs. The
+# persisted mode is applied at boot, dual stack by default.
 {
   config,
   lib,
@@ -28,7 +28,8 @@ in
   environment.systemPackages = [ netmode ];
 
   # netmode brings the IPv4 and IPv6 links up and down, and owns
-  # /etc/resolv.conf. The IPv4 network's unit comes from hosts/shared/vm.nix.
+  # /etc/resolv.conf. The IPv4 network's unit comes from
+  # hosts/shared/presets/vm.nix.
   systemd.network.networks = {
     "10-${ipv4}".linkConfig = {
       ActivationPolicy = "manual";

@@ -10,7 +10,7 @@
   ...
 }:
 let
-  inherit (import ../../modules/nixos/virt/libvirt/lib.nix { inherit lib; }) mkMac;
+  inherit (import ../../../modules/nixos/virt/libvirt/lib.nix { inherit lib; }) mkMac;
 
   # The guest's NICs, each named after its libvirt network.
   networks = [
@@ -22,6 +22,7 @@ in
 {
   imports = [
     (modulesPath + "/profiles/qemu-guest.nix")
+    ../features/utils/devenv
   ];
 
   # ┌──────┐
@@ -109,7 +110,7 @@ in
   # ┌───────┐
   # │ SHELL │
   # └───────┘
-  # The user's shell (./nixos.nix). Home Manager's zsh writes the dotfiles that
+  # The user's shell (../nixos.nix). Home Manager's zsh writes the dotfiles that
   # load its session variables.
   programs.zsh.enable = true;
   hm.users.default.programs.zsh.enable = true;

@@ -273,6 +273,29 @@ in
             ]
             ++ netmodeFreebsd.firstBoot;
           };
+
+          # Windows tests: Windows Server 2025 Core, evaluation (180 days;
+          # then `vm-guest reinstall windows-vm-01`). Its first start installs
+          # it unattended, which takes about 30 minutes; it then has
+          # `netmode`, in dual stack.
+          windows-vm-01 = {
+            image = "windows-server-2025";
+            dependsOn = [ "nixos-vm-01" ];
+            disk = 40;
+            interfaces = [
+              {
+                network = "vmnet";
+                ip = "10.111.0.13";
+              }
+              {
+                network = "vmnat";
+                ip = "10.111.1.13";
+              }
+              { network = "vmnet6"; }
+            ];
+            user = "nezuko";
+            authorizedKeys = [ pub.host.vm-shared.key ];
+          };
         };
       };
     }

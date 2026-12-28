@@ -1,7 +1,9 @@
 # libvirt/KVM host with VM guests and the libvirt networks they use, defined
 # here. A guest boots either an official VM image (`image`, ./images.nix),
 # provisioned on its first boot from a cloud-init (NoCloud) seed, or an image of
-# a NixOS configuration in this flake (`flake`).
+# a NixOS configuration in this flake (`flake`). A Windows `image` is an
+# installation ISO instead, installed unattended on the guest's first start
+# (./windows).
 #
 # A switch defines the networks and the guests, and creates an `image` guest's
 # disk when it has none; a `flake` guest's disk is built by `vm-guest` when it
@@ -83,7 +85,7 @@ let
           type = with lib.types; nullOr str;
           default = null;
           example = "freebsd-15.1";
-          description = "An image in ./images.nix, for `arch`, downloaded and set up on the first boot by its cloud-init seed (`packages`, `firstBoot`). Set this or `flake`.";
+          description = "An image in ./images.nix, for `arch`, downloaded and set up on the first boot by its cloud-init seed (`packages`, `firstBoot`); a `windows` one is installed unattended instead, and set up by ./windows/setup.ps1. Set this or `flake`.";
         };
         flake = lib.mkOption {
           type = with lib.types; nullOr str;
@@ -202,6 +204,7 @@ in
         name: g:
         let
           opt = "modules.virt.libvirt.guests.${name}";
+          windows = g.image != null && (images.${g.image}.${g.arch}.kind or null) == "windows";
           unknown = lib.filter (d: !(cfg.guests ? ${d})) g.dependsOn;
           missing = lib.filter (i: !(cfg.networks ? ${i.network})) g.interfaces;
           noDhcp = lib.filter (
@@ -234,6 +237,19 @@ in
           {
             assertion = g.flake == null || (g.firstBoot == [ ] && g.packages == [ ] && g.files == { });
             message = "${opt}: firstBoot, packages and files go in an image's seed; configure a flake guest in its host file.";
+          }
+          {
+            assertion = !windows || (g.firstBoot == [ ] && g.packages == [ ] && g.files == { });
+            message = "${opt}: a Windows guest has no seed for firstBoot, packages and files; it is set up by ./windows/setup.ps1.";
+          }
+          {
+            # Its NetBIOS name.
+            assertion = !windows || builtins.match "[A-Za-z0-9-]{1,15}" name != null;
+            message = "${opt}: a Windows guest's name is its computer name: at most 15 letters, digits and hyphens.";
+          }
+          {
+            assertion = !windows || g.authorizedKeys != [ ];
+            message = "${opt}.authorizedKeys: a Windows guest is reached by ssh key only.";
           }
         ]
       ) cfg.guests
