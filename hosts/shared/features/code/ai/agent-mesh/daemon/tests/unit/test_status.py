@@ -48,6 +48,17 @@ def test_snapshot_lists_own_agents_by_state_then_name(tmp_path):
     assert (agent.cwd, agent.tmux, agent.age_ms, agent.hung) == ("~/project", "project:2", 90_000, False)
 
 
+def test_client_labels_for_pi_and_claude(tmp_path):
+    daemon(tmp_path)
+    fresh(write(tmp_path / "agents" / "mac" / "A.json", record("A", client_type="pi", data={"mode": "tui", "tmux": {"session": "nixconf", "window": "1", "pane": "%1"}})))
+    fresh(write(tmp_path / "agents" / "mac" / "B.json", record("B", client_type="pi", data={"mode": "rpc"})))
+    fresh(write(tmp_path / "agents" / "mac" / "C.json", record("C", client_type="claude-code", data={"tmux": {"session": "nixconf", "window": "2", "pane": "%2"}})))
+
+    (own,) = status.load_snapshot(tmp_path, "mac", NOW).devices
+    labels = {a.name: a.tmux for a in own.agents}
+    assert labels == {"a": "pi:tui", "b": "pi:rpc", "c": "claude"}
+
+
 def test_unknown_states_are_kept_as_unknown(tmp_path):
     daemon(tmp_path)
     for agent_id, state in [("A", "sleeping"), ("B", "idle"), ("C", ""), ("D", 5)]:
@@ -135,9 +146,9 @@ def test_render_lines_fit_and_show_everything():
 
     assert lines[0] == [("daemon status ", "title"), ("healthy", "idle")]
     assert "mac · this device" in texts
-    busy = lines[texts.index(" ◉ nixconf  busy     2m  nixconf:1")]
-    assert [style for _, style in busy] == ["busy", "name", "busy", "dim", "dim"]
-    assert " ● old      hung?    5s" in texts
+    busy = lines[texts.index(" ◉ nixconf · nixconf:1 · busy  · 2m")]
+    assert [style for _, style in busy] == ["busy", "name", "dim", "dim", "dim", "busy", "dim", "dim"]
+    assert " ● old     ·           · hung? · 5s" in texts
     assert "linux  " in texts
     lit = [text_of(line) for line in status.render(snap, 200, lit=frozenset({"linux"}))]
     assert "linux ▪" in lit

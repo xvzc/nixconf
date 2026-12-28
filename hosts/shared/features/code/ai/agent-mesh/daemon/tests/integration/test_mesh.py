@@ -1,6 +1,5 @@
-"""Two real daemons against a local mosquitto: the scenarios of the protocol, end to end."""
+"""Two real P2P HTTP daemons over 127.0.0.1: the scenarios of the protocol, end to end."""
 
-import os
 import time
 
 from conftest import new_ulid, text_message, wait_for
@@ -25,7 +24,9 @@ def test_join_state_and_leave_are_mirrored(mesh, timing):
 
     agent.set_state("busy")
     took = wait_for(
-        lambda: (b.mirrored("test-a", agent.agent_id) or {}).get("state") == "busy", 3, "state on the peer"
+        lambda: (b.mirrored("test-a", agent.agent_id) or {}).get("state") == "busy",
+        3,
+        "state on the peer",
     )
     timing("state mirrored", took)
     assert took < 1.5
@@ -87,6 +88,21 @@ def test_message_is_delivered_and_the_outcome_reaches_the_sender(mesh, timing):
     assert received[0]["from"] == sender.address
 
 
+def test_read_receipt_is_delivered_without_answer(mesh):
+    a, b = mesh.pair()
+    sender, target = mesh.agent(a), mesh.agent(b)
+    wait_for(lambda: a.mirrored("test-b", target.agent_id), 3, "target on the sender's device")
+
+    receipt_id = a.send_read(sender.agent_id, target.address, new_ulid())
+    wait_for(
+        lambda: any(m["id"] == receipt_id for m in b.inbox(target.agent_id)),
+        5,
+        "read receipt in target inbox",
+    )
+    time.sleep(0.5)
+    assert a.inbox(sender.agent_id) == []
+
+
 def test_unknown_agent_is_not_found(mesh):
     a, b = mesh.pair()
     sender = mesh.agent(a)
@@ -96,19 +112,15 @@ def test_unknown_agent_is_not_found(mesh):
     assert reason_of(a.answer_to(sender.agent_id, message_id)) == "agent-not-found"
 
 
-def test_target_daemon_answers_agent_not_found_over_mqtt(mesh):
-    a, b = mesh.pair()
-    client = mesh.client()
-    raw_agent = new_ulid()
-    client.subscribe(f"msg/test-z/{raw_agent}")
-
+def test_target_daemon_answers_agent_not_found_over_http(mesh):
+    _, b = mesh.pair()
     message_id = new_ulid()
     target = f"test-b/{new_ulid()}"
-    client.publish(
-        f"msg/{target}", text_message(message_id, f"test-z/{raw_agent}", target)
+    status, answer = b.post_http(
+        f"msg/{target}", text_message(message_id, f"test-z/{new_ulid()}", target)
     )
-    wait_for(lambda: client.received(f"msg/test-z/{raw_agent}"), 5, "an answer")
-    assert reason_of(client.received("msg/")[0]) == "agent-not-found"
+    assert status == 200
+    assert reason_of(answer) == "agent-not-found"
 
 
 def test_message_to_a_killed_device_is_device_offline(mesh, timing):
@@ -117,8 +129,12 @@ def test_message_to_a_killed_device_is_device_offline(mesh, timing):
     wait_for(lambda: a.mirrored("test-b", target.agent_id), 3, "target on the sender's device")
 
     b.kill()
-    took = wait_for(lambda: a.device_alive("test-b") is False, 5, "the Will to mark the device offline")
-    timing("Will seen after SIGKILL", took)
+    took = wait_for(
+        lambda: a.device_alive("test-b") is False,
+        5,
+        "ECONNREFUSED to mark the device offline",
+    )
+    timing("offline seen after SIGKILL", took)
     assert took < 3
 
     message_id = a.send_text(sender.agent_id, target.address)
@@ -126,56 +142,17 @@ def test_message_to_a_killed_device_is_device_offline(mesh, timing):
     assert reason_of(a.answer_to(sender.agent_id, message_id)) == "device-offline"
 
 
-def test_puback_without_subscribers_is_device_offline(mesh, timing):
-    a, _ = mesh.pair()
-    sender = mesh.agent(a)
-    client = mesh.client()
-    # A device with agents but no daemon subscribed to its `msg/` topic: only its heartbeat is faked.
-    ghost_agent = new_ulid()
-    ghost_record = {
-        "v": 1,
-        "client_type": "claude-code",
-        "device": "test-z",
-        "agent_id": ghost_agent,
-        "session_id": "s",
-        "started_at": int(time.time() * 1000),
-        "name": "ghost",
-        "state": "idle",
-        "pid": os.getpid(),
-        "updated_at": int(time.time() * 1000),
-    }
-    client.publish(
-        "beat/test-z",
-        {"v": 1, "device": "test-z", "run": new_ulid(), "seq": 1, "agents": [ghost_record]},
-        qos=0,
-    )
-    wait_for(lambda: a.mirrored("test-z", ghost_agent), 3, "the ghost agent on the sender's device")
-
-    started = time.monotonic()
-    message_id = a.send_text(sender.agent_id, f"test-z/{ghost_agent}")
-    wait_for(lambda: a.answer_to(sender.agent_id, message_id), 5, "the outcome")
-    timing("PUBACK 0x10 to device-offline", time.monotonic() - started)
-
-    answer = a.answer_to(sender.agent_id, message_id)
-    assert reason_of(answer) == "device-offline"
-    assert answer["body"]["detail"] == "no matching subscribers"
-
-
 def test_duplicate_message_is_delivered_once_and_answered_twice(mesh):
     a, b = mesh.pair()
     target = mesh.agent(b)
     wait_for(lambda: a.mirrored("test-b", target.agent_id), 3, "the agent to join")
-    client = mesh.client()
-    raw_agent = new_ulid()
-    client.subscribe(f"msg/test-z/{raw_agent}")
 
     message_id = new_ulid()
-    message = text_message(message_id, f"test-z/{raw_agent}", target.address)
-    client.publish(f"msg/{target.address}", message)
-    client.publish(f"msg/{target.address}", message)
+    message = text_message(message_id, f"test-z/{new_ulid()}", target.address)
+    status1, first = b.post_http(f"msg/{target.address}", message)
+    status2, second = b.post_http(f"msg/{target.address}", message)
 
-    wait_for(lambda: len(client.received(f"msg/test-z/{raw_agent}")) == 2, 5, "two answers")
-    first, second = client.received("msg/")
+    assert status1 == 200 and status2 == 200
     assert first == second
     assert first["kind"] == "delivered"
     assert [m["id"] for m in b.inbox(target.agent_id)] == [message_id]
@@ -194,80 +171,49 @@ def test_eleventh_message_in_a_minute_is_rate_limited(mesh):
     assert len(b.inbox(target.agent_id)) == 10
 
 
-# Daemons: takeover, lock, stop, broker restart.
-
-
-def test_second_daemon_of_a_device_takes_over(mesh, timing):
-    a, b = mesh.pair()
-    agent = mesh.agent(b)
-    wait_for(lambda: a.mirrored("test-b", agent.agent_id), 3, "the agent on test-a")
-
-    started = time.monotonic()
-    newer = mesh.daemon("test-a", name="test-a-newer")
-    assert a.wait_exit(10) == 0
-    assert "(0x8E)" in a.log_path.read_text(), "the daemon must exit because of the takeover"
-    timing("takeover: first daemon exits", time.monotonic() - started)
-
-    newer.wait_connected()
-    time.sleep(7)  # longer than the longest reconnect backoff
-    assert not a.running()
-    assert newer.running()
-    wait_for(lambda: newer.mirrored("test-b", agent.agent_id), 10, "the new daemon to mirror test-b")
-    wait_for(lambda: b.device_alive("test-a"), 10, "test-b to see test-a alive")
+# Daemons: lock, clean stop, peer restart.
 
 
 def test_second_daemon_on_the_same_directory_exits(mesh):
     a, _ = mesh.pair()
-    again = mesh.daemon("test-a", name="test-a")  # same device and directory
+    again = mesh.daemon("test-a", port=a.port, peers=a.peers, name="test-a")
     assert again.wait_exit(10) == 0
     assert a.running()
     assert a.daemon_json()["connected"] is True
 
 
-def test_clean_stop_sends_leave_with_seq_and_no_will(mesh, timing):
+def test_clean_stop_sends_leave_and_peer_marks_offline(mesh, timing):
     a, b = mesh.pair()
-    client = mesh.client()
-    client.subscribe("leave/+")
-    wait_for(lambda: a.daemon_json(), 3, "daemon.json")
-    run = a.daemon_json()["run"]
-
     started = time.monotonic()
     a.terminate()
     assert a.wait_exit(10) == 0
     timing("clean stop", time.monotonic() - started)
 
-    wait_for(lambda: client.received("leave/test-a"), 3, "the leave")
-    time.sleep(1.5)  # a Will would follow the disconnect at once
-    leaves = client.received("leave/test-a")
-    assert len(leaves) == 1
-    assert leaves[0]["run"] == run
-    assert isinstance(leaves[0]["seq"], int)
     wait_for(lambda: b.device_alive("test-a") is False, 3, "test-b to see test-a gone")
 
 
-def test_broker_restart_reconnects_without_resending_stale_messages(mesh, timing):
+def test_peer_restart_recovers_without_resending_stale_messages(mesh, timing):
     a, b = mesh.pair()
     sender, target = mesh.agent(a), mesh.agent(b)
     wait_for(lambda: a.mirrored("test-b", target.agent_id), 3, "target on the sender's device")
 
-    mesh.broker.stop()
-    wait_for(lambda: a.daemon_json()["connected"] is False, 10, "test-a to notice the outage")
-    outage_id = a.send_text(sender.agent_id, target.address, "sent while the broker is down")
+    b.kill()
+    wait_for(lambda: a.device_alive("test-b") is False, 5, "test-a to notice test-b is down")
+    outage_id = a.send_text(sender.agent_id, target.address, "sent while peer is down")
     wait_for(lambda: a.answer_to(sender.agent_id, outage_id), 5, "the outage outcome")
     assert reason_of(a.answer_to(sender.agent_id, outage_id)) == "device-offline"
 
-    mesh.broker.start()
-    watcher = mesh.client()
-    watcher.subscribe("msg/#")  # only on this local broker: it makes every msg/ publish observable
     started = time.monotonic()
-    wait_for(lambda: a.daemon_json()["connected"] and b.daemon_json()["connected"], 20, "both daemons to reconnect")
-    wait_for(lambda: a.mirrored("test-b", target.agent_id), 20, "the mesh to recover")
-    timing("mesh recovered after a broker restart", time.monotonic() - started)
+    b.start()
+    wait_for(
+        lambda: a.device_alive("test-b") and b.device_alive("test-a"),
+        10,
+        "both daemons to reconnect",
+    )
+    wait_for(lambda: a.mirrored("test-b", target.agent_id), 10, "the mesh to recover")
+    timing("mesh recovered after peer restart", time.monotonic() - started)
 
     message_id = a.send_text(sender.agent_id, target.address, "after the restart")
     wait_for(lambda: a.answer_to(sender.agent_id, message_id), 5, "the outcome")
     assert a.answer_to(sender.agent_id, message_id)["kind"] == "delivered"
-
-    texts = [m["id"] for m in watcher.received("msg/") if m["kind"] == "text"]
-    assert texts == [message_id], "only the message sent after the restart may be on the broker"
     assert [m["id"] for m in b.inbox(target.agent_id)] == [message_id]

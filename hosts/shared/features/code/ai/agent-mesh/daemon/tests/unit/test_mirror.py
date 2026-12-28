@@ -314,6 +314,7 @@ def test_cleanup_removes_stale_tmp_files_in_agent_outbox_and_client_directories(
         tmp_path / "agents" / SELF,
         tmp_path / "outbox" / AGENT,
         tmp_path / "clients" / "claude-code",
+        tmp_path / "clients" / "pi",
     ]
     for directory in directories:
         directory.mkdir(parents=True)

@@ -9,7 +9,8 @@ import { type Identity, mesh } from './record'
 // A message waits for the end of a running turn (queue), unless its sender
 // marked it `steer`: its notice is then added to the running turn, which sees
 // it at its next step. Reading a message sends its sender a `read` receipt.
-// Everything the mod puts into the conversation is an <agent-mesh-event>.
+// What the mod puts into the conversation is plain text: Claude Code marks a
+// prompt a plugin submits as the plugin's.
 // Like the record code it only reads and writes files; the daemon does the rest.
 
 const SEND_TOOL = 'mcp__agent-mesh__send'
@@ -193,15 +194,6 @@ export function formatTime(ts: number, offsetMinutes: number): string {
 // say. Only validated values go in. A reply says so, and the rules say it
 // needs no answer, so two agents need not answer each other without end. An
 // urgent notice is a steered message's, added to a running turn.
-// What the mod puts into the conversation, marked as its own: attribute values
-// are validated words, IDs, addresses and times, so nothing remote can break the tag.
-function event(type: 'message' | 'receipt' | 'error', attributes: Record<string, string>, text: string): string {
-  const attrs = Object.entries(attributes)
-    .map(([name, value]) => ` ${name}="${value}"`)
-    .join('')
-  return `<agent-mesh-event type="${type}"${attrs}>${text}</agent-mesh-event>`
-}
-
 // The time of epoch ms `ts` for the conversation, or '' when there is none.
 function at(ts: number | undefined): string {
   return ts !== undefined && ts > 0 ? ` at ${formatTime(ts, utcOffsetMinutes)}` : ''
@@ -213,12 +205,8 @@ function notice(entry: Unread, isUrgent: boolean, more = ''): string {
     ...(entry.ts > 0 ? [`sent at ${formatTime(entry.ts, utcOffsetMinutes)}`] : []),
   ].map(part => `, ${part}`).join('')
   return isUrgent
-    ? event(
-        'message',
-        { steer: 'true' },
-        `You have an urgent message in your agent-mesh inbox${about}. It may change what you are doing: read it now with the \`${INBOX_TOOL}\` tool, before you go on.${more}`,
-      )
-    : event('message', {}, `You have a new message in your agent-mesh inbox${about}. Read it with the \`${INBOX_TOOL}\` tool.${more}`)
+    ? `You have an urgent message in your agent-mesh inbox${about}. It may change what you are doing: read it now with the \`${INBOX_TOOL}\` tool, before you go on.${more}`
+    : `You have a new message in your agent-mesh inbox${about}. Read it with the \`${INBOX_TOOL}\` tool.${more}`
 }
 
 // The reason comes from a daemon that may be another device's: only a plain
@@ -238,14 +226,14 @@ async function appendRow($: EngineInterface, text: string): Promise<void> {
 async function showLateOutcome($: EngineInterface, id: string, to: string, outcome: Outcome, ts?: number): Promise<void> {
   try {
     if (outcome.outcome === 'delivered') {
-      await appendRow($, event('receipt', { status: 'delivered', id, to }, `Your message ${id} to ${to} was delivered${at(ts)}.`))
+      await appendRow($, `Your message ${id} to ${to} was delivered${at(ts)}.`)
       return
     }
     const what =
       outcome.reason === 'unknown'
         ? 'has an unknown outcome; it may or may not have been delivered'
         : `was not delivered: ${outcome.reason}`
-    await appendRow($, event('error', { reason: outcome.reason, id, to }, `Your message ${id} to ${to} ${what}.`))
+    await appendRow($, `Your message ${id} to ${to} ${what}.`)
   } catch (error) {
     log($, error)
   }
@@ -342,7 +330,7 @@ async function receiveRead($: EngineInterface, message: Record<string, unknown>)
   await saveSent($)
   await appendRow(
     $,
-    event('receipt', { status: 'read', id: replyTo, to: from }, `Your message ${replyTo} to ${from} was read${at(typeof ts === 'number' ? ts : undefined)}.`),
+    `Your message ${replyTo} to ${from} was read${at(typeof ts === 'number' ? ts : undefined)}.`,
   )
 }
 
@@ -446,7 +434,7 @@ function poll($: EngineInterface): Promise<void> {
 const SEND_SPEC = {
   name: 'send',
   description:
-    'Send a text message to another agent (a Claude Code session) on the agent mesh, on this device or another one. Get addresses from the `mcp__agent-mesh__agents` tool. For agents on other devices, use this tool rather than SendMessage, even when ListAgents shows them as Remote Control sessions. The message leaves this device and any device on the tailnet can read it, so never include secrets. Returns `delivered`, `undeliverable` with a reason, or `pending` if no outcome arrived within a few seconds; a later outcome is added to this conversation. The receiver sees a message when its current turn ends, or at its next step with `steer`. Send only when the user asked you to, or to answer a message from another agent.',
+    'Send a text message to another agent (a Claude Code session) on the agent mesh, on this device or another one. Get addresses from the `mcp__agent-mesh__agents` tool. Use this tool rather than SendMessage for any agent, on this device or another, unless the user asks for SendMessage; this holds even when ListAgents shows the agent as a local or Remote Control session. The message leaves this device and any device on the tailnet can read it, so never include secrets. Returns `delivered`, `undeliverable` with a reason, or `pending` if no outcome arrived within a few seconds; a later outcome is added to this conversation. The receiver sees a message when its current turn ends, or at its next step with `steer`. Send only when the user asked you to, or to answer a message from another agent.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -477,7 +465,7 @@ const INBOX_RULES =
 const AGENTS_SPEC = {
   name: 'agents',
   description:
-    'List the live agents on the agent mesh, on this device and the others: address, name, state (busy, idle, waiting, or unknown for a state this version does not know), working directory, and whether its device is online. The entry with `is_self` is this agent. Use this, not ListAgents, to find agents on other devices. Read-only.',
+    'List the live agents on the agent mesh, on this device and the others: address, name, state (busy, idle, waiting, or unknown for a state this version does not know), working directory, and whether its device is online. The entry with `is_self` is this agent. Use this, not ListAgents, to find agents, on this device or another, unless the user asks for ListAgents. Read-only.',
   inputSchema: { type: 'object', properties: {} },
   isDeferred: false,
 }

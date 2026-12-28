@@ -1,18 +1,17 @@
-# agent-mesh protocol, v1 (draft)
+# agent-mesh protocol, v1
 
 agent-mesh lets agents on several devices see each other and send each other
-messages. This document is the contract between its three parts:
+messages. This document is the contract between its two parts:
 
-- **Agents** (Claude Code processes, through a mod) read and write local files
-  only.
-- **The daemon**, exactly one per device, is the only part that talks to MQTT. It
-  speaks for all the agents of its device.
-- **The broker** only relays. It keeps no state: nothing is retained, and no
-  session outlives a connection.
+- **Agents** (Claude Code processes via a mod, and Pi processes via an
+  extension) read and write local files only.
+- **The daemon**, exactly one per device, is the only part that talks over the
+  network. It speaks for all the agents of its device and exchanges state and
+  messages directly with peer daemons over HTTP/1.1.
 
 ```text
-agent ── files ──> daemon ── MQTT ──> broker ── MQTT ──> daemon ── files ──> agent
-         (local)                  (Tailscale)                    (local)
+agent ── files ──> daemon ── HTTP/1.1 ──> daemon ── files ──> agent
+         (local)             (Tailscale)             (local)
 ```
 
 Everything rests on three events: an agent **joins** when it starts, its
@@ -21,86 +20,126 @@ ends. The heartbeat carries every live agent's full record, so it alone decides
 who is there and what they are doing; join, state and leave only make changes
 show up sooner.
 
-Status: draft. See [Implementation status](#implementation-status) for what the
-current code does.
+Status: implemented. See [Implementation status](#implementation-status) for
+what the current code does.
 
 ## Terms
 
 | Term | Meaning |
 | --- | --- |
-| device | A machine running a daemon, named by `AGENT_MESH_DEVICE`, which the Nix configuration sets to its hostname (`nixos-desktop-01`). Lowercase letters, digits and `-` |
+| device | A machine running a daemon, named by `device` in `~/.config/agent-mesh/config.json`, which the Nix configuration sets to its hostname (`nixos-desktop-01`). Lowercase letters, digits and `-` |
 | agent | One running client process on a device, named by an agent ID that stays the same until the process exits |
 | agent address | `<device>/<agent>`: an agent anywhere in the mesh |
 | session | The conversation an agent runs, named by the client's session ID. It can change (`/clear`, `/resume`), and two agents can share one (a session resumed twice) |
 | run | One run of a daemon, named by a ULID made at its start |
-| client type | What runs the agent: `claude-code`; others may join later |
+| client type | What runs the agent: `claude-code` or `pi`; others may join later |
 | epoch ms | Milliseconds since the Unix epoch, as a JSON number |
+
+## Configuration
+
+The daemon, `agent-mesh-status`, and client plugins read their configuration
+from a JSON file:
+
+1. `AGENT_MESH_CONFIG` environment variable if set (primarily for tests)
+2. `$XDG_CONFIG_HOME/agent-mesh/config.json` if `XDG_CONFIG_HOME` is set
+3. `~/.config/agent-mesh/config.json`
+
+| Field | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `device` | yes | — | This device's name (`^[a-z0-9-]+$`) |
+| `bind` | no | `"0.0.0.0"` | Listen address for the inbound HTTP server |
+| `port` | no | `7788` | Listen port (`1`–`65535`), and default port for peers that omit one |
+| `peers` | no | `[]` | Array of `{ "device": "<name>", "url": "http://<host>[:<port>]" }` objects (or string entries) |
+| `dir` | no | `"~/.cache/agent-mesh"` | Base directory for local state and mirror files |
+| `log_level` | no | `"INFO"` | One of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
+
+Peer URLs must use `http://` with no path, query, fragment, or userinfo.
+Entries naming this device are skipped; duplicate peer device names are
+rejected.
+
+The Nix configuration generates `~/.config/agent-mesh/config.json` with `peers`
+for the tailnet hosts (`macbook-air-m2`, `nixos-desktop-01`, `nixos-vm-01`,
+`nixos-vm-02`) on port `7788`.
 
 ## Transport
 
-- MQTT 5 to the broker on the router, `router.tailb7f463.ts.net:1883`.
-- No TLS and no authentication: the broker only listens on the tailnet, and
-  WireGuard encrypts the traffic. See [Security](#security).
-- Every topic is under the root `agent-mesh/v1`.
-- Payloads are UTF-8 JSON objects on one line. Nothing is retained.
-- Heartbeats use QoS 0 (the next one follows in 2 s). Everything else uses QoS 1,
-  and receivers tolerate duplicates.
+- Brokerless peer-to-peer HTTP/1.1 (`ThreadingHTTPServer`). Each daemon listens
+  on `bind:port` (default `0.0.0.0:7788`) with a 5 s server socket timeout.
+- No TLS and no authentication: traffic stays on the tailnet (encrypted by
+  WireGuard) or loopback. See [Security](#security).
+- Inbound connections are checked against a source-IP allowlist before any
+  request is read (IPv6 zone IDs are stripped and IPv4-mapped IPv6 addresses
+  are unwrapped):
+  - `100.64.0.0/10` (Tailscale CGNAT)
+  - `fd7a:115c:a1e0::/48` (Tailscale ULA)
+  - `127.0.0.0/8` (IPv4 loopback)
+  - `::1/128` (IPv6 loopback)
+- Every endpoint is `POST /agent-mesh/v1/...`. Other HTTP methods return
+  `405 Method Not Allowed` with `Allow: POST`.
+- Payloads are single-line UTF-8 JSON objects sent with
+  `Content-Type: application/json` and an explicit `Content-Length`.
+- Body size caps are enforced from `Content-Length` before reading the body:
+  - State-plane endpoints (`hello`, `leave/<device>`, `join`, `state`,
+    `leave/<device>/<agent>`): **64 KiB** (`65536` bytes)
+  - Heartbeat (`beat`): **1 MiB** (`1048576` bytes)
+  - Message (`msg`): **256 KiB** (`262144` bytes); the receiver still rejects
+    `text` messages over 64 KiB with `too-large`
+- Common error responses:
+  - `400 Bad Request`: missing/invalid/negative `Content-Length`, truncated
+    body, or malformed/invalid JSON payload
+  - `404 Not Found`: unknown path, invalid device/agent name, or
+    `msg/<device>/<agent>` addressed to another device
+  - `413 Payload Too Large` (`Connection: close`): `Content-Length` exceeds the
+    endpoint cap
+  - `503 Service Unavailable` (`Connection: close`): the inbound message
+    handler did not complete within 5 s or raised an error
 
-### Connection
+### Outbound state pushes
 
-The daemon connects with:
+Each configured peer has one dedicated coalescing worker thread using HTTP/1.1
+keep-alive connections (`2 s` connect/request timeout):
 
-| Setting | Value | Why |
-| --- | --- | --- |
-| Client ID | `agent-mesh-<device>` | A second connection of the same device takes the first one over |
-| Clean Start | 1 | Nothing from a previous connection carries over |
-| Session Expiry Interval | 0 | Subscriptions end with the connection, so the broker never queues for an absent daemon |
-| Keepalive | 5 s | The broker notices a dead connection within 7.5 s |
-| Will | `leave/<device>` with the run, QoS 1, Will Delay 0 | Others learn at once when the connection breaks |
+- Work priority is `leave`, then `hello`, then `beat`, then queued agent events
+  (`join`, `state`, `leave/<device>/<agent>`).
+- A newer `beat` supersedes any pending `beat` and clears queued agent events,
+  because the heartbeat carries every live agent's full record.
+- If a reused keep-alive connection fails with `RemoteDisconnected`,
+  `ConnectionResetError`, or `BrokenPipeError`, the worker retries once on a
+  fresh connection.
+- On failure (or a non-2xx HTTP status), the worker backs off per peer with the
+  sequence `(1, 2, 4, 5)` s. A 2xx state-plane response, a valid inbound
+  state-plane request from that peer, or a valid inbound `msg` from that peer's
+  sender device resets its backoff immediately.
+- `ECONNREFUSED` (`ConnectionRefusedError`) on an outbound state push or
+  message send notifies the engine immediately so an alive peer is marked not
+  alive without waiting for the 7 s heartbeat timeout.
 
-Then, in order: subscribe (see below), wait for the SUBACK, publish `hello`.
-
-If the broker disconnects it with reason `0x8E` (session taken over), another
-daemon of this device is connected: this daemon exits and does not reconnect.
-
-## Topics
-
-| Topic | QoS | Payload | Sent when |
-| --- | --- | --- | --- |
-| `hello/<device>` | 1 | `{ "v": 1, "run": "..." }` | The daemon connects or reconnects |
-| `beat/<device>` | 0 | Heartbeat | Every 2 s while connected, and at once after a `hello` from another device |
-| `leave/<device>` | 1 | `{ "v": 1, "run": "...", "seq": 0 }`; the Will has no `seq` | The daemon stops cleanly; also its Will |
-| `join/<device>/<agent>` | 1 | Agent event | An agent starts, or comes back from a hang |
-| `state/<device>/<agent>` | 1 | Agent event | An agent's record changes |
-| `leave/<device>/<agent>` | 1 | `{ "v": 1, "run": "...", "seq": 0 }` | An agent ends, crashes or is treated as crashed |
-| `msg/<device>/<agent>` | 1 | Message | See [Messages](#messages) |
-
-Only the daemon of `<device>` publishes `hello/`, `beat/`, `leave/`, `join/` and
-`state/` topics for `<device>`. Any daemon may publish to `msg/...`.
-
-### Subscriptions
-
-A daemon subscribes to exactly these, and nothing else:
-
-```text
-hello/+   beat/+   leave/+   join/+/+   state/+/+   leave/+/+   msg/<self>/+
-```
-
-It ignores everything under its own device name except `msg/<self>/+`. It never
-subscribes to `#`, and nothing else may hold a subscription matching another
-device's `msg/...`: the broker's "no matching subscribers" answer (see
-[Delivery](#delivery)) only means something if the target's daemon is the sole
-subscriber. A person watching by hand subscribes to `beat/#`, `join/#`,
-`state/#`, `leave/#` or `hello/#`. Before v1 goes live, every daemon of the
-earlier draft (which subscribes to `agent-mesh/v1/#`) must be stopped.
+Outbound messages use a separate thread pool (`8` workers) with
+`Connection: close`, a `5 s` connect timeout, and a `10 s` read timeout.
 
 ### One daemon per device
 
 The daemon holds a lock on `$AGENT_MESH_DIR/daemon.lock` that the operating
 system releases when the process ends (`flock(2)` on an open file), and exits if
-another process holds it. Its MQTT client runs in the same process, so nothing
-keeps the connection after the daemon dies. The fixed client ID is the second
-line of defense.
+another process holds it.
+
+## Endpoints
+
+All paths are under `/agent-mesh/v1` and accept `POST` only:
+
+| Path | Body cap | Payload | Success response | Sent when |
+| --- | --- | --- | --- | --- |
+| `/agent-mesh/v1/hello/<device>` | 64 KiB | `{ "v": 1, "run": "..." }` | `204 No Content` | The daemon starts |
+| `/agent-mesh/v1/beat/<device>` | 1 MiB | Heartbeat | `204 No Content` | Every 2 s, and at once when another device becomes alive or starts a new run |
+| `/agent-mesh/v1/leave/<device>` | 64 KiB | `{ "v": 1, "run": "...", "seq": 0 }` (`seq` optional) | `204 No Content` | The daemon stops cleanly |
+| `/agent-mesh/v1/join/<device>/<agent>` | 64 KiB | Agent event | `204 No Content` | An agent starts, or comes back from a hang |
+| `/agent-mesh/v1/state/<device>/<agent>` | 64 KiB | Agent event | `204 No Content` | An agent's record changes |
+| `/agent-mesh/v1/leave/<device>/<agent>` | 64 KiB | `{ "v": 1, "run": "...", "seq": 0 }` | `204 No Content` | An agent ends, crashes or is treated as crashed |
+| `/agent-mesh/v1/msg/<device>/<agent>` | 256 KiB | Message | `200 OK` with JSON answer for `text`; `204 No Content` for `read` or other kinds | See [Messages](#messages) |
+
+Only the daemon of `<device>` pushes `hello`, `beat`, `leave`, `join` and
+`state` for `<device>`; a daemon ignores any state-plane request bearing its
+own device name. Any peer daemon may `POST` to `/agent-mesh/v1/msg/<self>/<agent>`.
 
 ## Records
 
@@ -128,9 +167,9 @@ Kept as a local file, and carried in heartbeats and agent events.
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `v` | number | yes | Protocol version, `1` |
-| `client_type` | string | yes | See [Terms](#terms) |
+| `client_type` | string | yes | `claude-code`, `pi`, or another client type |
 | `device` | string | yes | The agent's device |
-| `agent_id` | string | yes | The agent; a ULID, the topic's last level and the file name |
+| `agent_id` | string | yes | The agent; a ULID, the path's last segment and the file name |
 | `session_id` | string | yes | The conversation the agent runs now. May change, and may equal another agent's |
 | `started_at` | epoch ms | yes | When the agent started |
 | `name` | string | yes | Human-readable name, possibly not unique |
@@ -145,14 +184,14 @@ States:
 - `busy`: the agent is working on a turn.
 - `idle`: the agent waits for its user's next prompt.
 - `waiting`: the agent waits for its user to answer something, such as a
-  permission prompt.
+  permission prompt or `ask_user` tool call.
 
 Readers keep a record whose state they do not know and show it as `unknown`, so a
 newer client's states still reach older daemons and viewers.
 
 Known `data` keys:
 
-- `title`: the session's title.
+- `title`: the session's title (or `null` when unset in Pi).
 - `tmux`: where the agent runs, for jumping to it:
   `{ "socket": "<path>", "session": "<name>", "window": "<index>", "pane": "%<id>" }`.
 
@@ -180,8 +219,8 @@ Payload of `join` and `state`:
 
 Each `beat`, `join`, `state`, `leave/<device>/<agent>` and clean
 `leave/<device>` a daemon sends takes the next `seq` of its run, so a receiver
-can tell which of two messages on different topics the daemon sent later. The
-Will is fixed at connect, so it has no `seq`.
+can tell which of two messages on different endpoints the daemon sent later. An
+unsequenced `leave/<device>` has no `seq`.
 
 ## Lifecycle
 
@@ -189,22 +228,22 @@ Will is fixed at connect, so it has no `seq`.
 
 | Event | Agent (local) | Its daemon |
 | --- | --- | --- |
-| Starts (first `session.start` in the process; interactive only) | Makes `agent_id` and keeps it across the client's own reloads (the Claude Code mod: `$.state`); writes its record, `state: idle` | `join` |
-| Client reloads its code (`session.start` again) | Same `agent_id`; rewrites its record | `state` if the record changed |
-| Prompt with a session title | `name`, `data.title` | `state` |
+| Starts (first session start in the process; interactive only) | Makes `agent_id` and keeps it across client reloads (Claude Code mod: `$.state`; Pi extension: `$AGENT_MESH_DIR/clients/pi/<pid>.json`); writes its record, `state: idle` | `join` |
+| Client reloads its code (session start again) | Same `agent_id`; rewrites its record | `state` if the record changed |
+| Prompt with a session title | Updates `name`, `data.title` | `state` |
 | Main turn starts (not a subagent's) | `state: busy` | `state` |
-| A person must answer (permission, question, MCP input) | `state: waiting` | `state` |
+| A person must answer (permission, question, MCP input, or Pi `ask_user`) | `state: waiting` | `state` |
 | That answer arrives | Back to `busy` or `idle` | `state` |
 | Main turn completes | `state: idle` | `state` |
-| `/clear`, or `/resume` in the same process | Same `agent_id`; new `session_id`; title cleared after `/clear` | `state` |
+| `/clear`, or `/resume` / session switch in the same process | Same `agent_id`; new `session_id`; title cleared or updated | `state` |
 | Every 5 s | Rewrites its record unchanged (its own heartbeat: refreshes the file's modification time) | Nothing: the content did not change |
-| Ends for any other reason (`session.end`: exit, logout, other) | Stops the 5 s refresh, then writes `state: ended` | `leave/<device>/<agent>`; removes its files |
+| Ends for any other reason (exit, shutdown, logout) | Stops the 5 s refresh, writes `state: ended`, removes fallback identity file (Pi) | `leave/<device>/<agent>`; removes its files |
 | Crashes, or is killed | None | Within 2 s: sees the process gone; as on exit |
 | Hangs (no file refresh for 15 s) | None | Leaves it out of heartbeats, keeping its files; when the file is refreshed again, `join` |
 
-`ended` is written only when the process ends, never on `/clear` or `/resume`.
-The agent serializes its file writes, so the 5 s refresh can never overwrite
-`ended`.
+`ended` is written only when the process ends, never on `/clear`, `/resume`, or
+session switches. The agent serializes its file writes, so the 5 s refresh can
+never overwrite `ended`.
 
 A process is "gone" when its `pid` no longer runs, or now belongs to a process
 that started after the record's `started_at` (the `pid` was reused). An agent
@@ -219,13 +258,13 @@ from the moment the daemon runs.
 
 | Event | Daemon |
 | --- | --- |
-| Starts | Takes the lock; makes a new `run`; deletes all other devices' files (its view starts empty) |
-| Connects or reconnects | Subscribes, then `hello`, then a heartbeat |
-| Receives `hello` from another device | Sends its next heartbeat at once |
-| Every 2 s | Checks each local agent (not `ended`, process not gone, file refreshed within 15 s), handles those that ended or crashed, sends `beat`; refreshes `daemon.json` |
-| Loses its own connection | Treats every other device as not alive at once; its own agents stay alive |
-| Stops cleanly | `leave/<device>`, then disconnects |
-| Dies or loses the network | The broker sends its Will, `leave/<device>` |
+| Starts | Takes the lock; makes a new `run`; deletes all other devices' files (its view starts empty); starts the HTTP server, message pool, and per-peer workers; writes `daemon.json`; pushes `hello` and an immediate `beat` to all peers |
+| Receives `hello` or `beat` from a peer that was not alive or started a new run | Updates its view and sends an immediate `beat` back to that peer |
+| Every 0.25 s | Scans local agent records and outbox files |
+| Every 2 s | Checks each local agent (not `ended`, process not gone, file refreshed within 15 s), handles those that ended or crashed, pushes `beat` to all peers; ticks remote liveness view; refreshes `daemon.json` |
+| Every 10 s | Cleans up expired inbox files and stale directories |
+| Receives `ECONNREFUSED` from an alive peer | Marks that peer not alive immediately (unsequenced leave) |
+| Stops cleanly (`SIGTERM`/`SIGINT`) | Pushes `leave/<device>` (with `seq`) to all currently alive peers, bypassing backoff; waits up to 2 s for pushes to finish, then closes the server and exits |
 
 ### Liveness
 
@@ -233,16 +272,17 @@ Each daemon judges on its own monotonic clock, from what it receives:
 
 - **Run.** A device's current run is set by its `hello` or heartbeat. A `hello`
   or heartbeat of another run resets the device: all its agents are dropped and
-  the new run's messages rebuild them. The receiver remembers the last few runs
-  of each device and ignores anything from them, so a delayed message of an old
-  run cannot switch the device back. `join`, `state` and `leave` of a run that is
+  the new run's messages rebuild them. The receiver remembers the last 8 runs of
+  each device and ignores anything from them, so a delayed request of an old run
+  cannot switch the device back. `join`, `state` and `leave` of a run that is
   not current are ignored.
 - **Device.** Alive from its first `hello` or heartbeat until 7 s pass without a
-  heartbeat (three and a half beats), or a `leave/<device>` of its current run
-  arrives. After a clean `leave` (which has a `seq`), only a heartbeat of the same
-  run with a greater `seq`, or of a new run, makes it alive again. After a Will
-  (no `seq`), any heartbeat of the current run does, so a stale Will is corrected
-  by the next heartbeat.
+  heartbeat (three and a half beats), a `leave/<device>` of its current run
+  arrives, or an outbound connection to it receives `ECONNREFUSED`. After a
+  clean `leave` (which has a `seq`), only a heartbeat of the same run with a
+  greater `seq`, or of a new run, makes it alive again. After an unsequenced
+  leave (no `seq`, including `ECONNREFUSED`), any heartbeat of the current run
+  restores it.
 - **Agent membership.** The device's latest heartbeat decides who is there. An
   agent missing from a heartbeat is gone only if that heartbeat's `seq` is
   greater than the `seq` of the agent's `join`; a heartbeat sent before the join
@@ -255,7 +295,7 @@ Each daemon judges on its own monotonic clock, from what it receives:
   the device back with its agents.
 - **Local agents.** A daemon judges its own device's agents by its local checks
   (record not `ended`, process not gone, file refreshed within 15 s), not by
-  MQTT; they stay alive while it is disconnected.
+  HTTP; they stay alive regardless of peer reachability.
 
 How long others take to notice:
 
@@ -264,11 +304,12 @@ How long others take to notice:
 | Agent exits | `leave/<device>/<agent>` | Milliseconds |
 | Agent crashes | The daemon's process check | Up to 2 s |
 | Agent hangs | No file refresh | 15 s |
-| Daemon stops, or its process is killed | `leave/<device>`, or the Will on the closed connection | Milliseconds |
-| Device sleeps, powers off or loses the network | 7 s without a heartbeat, or the Will after the keepalive | About 7 s |
+| Daemon stops cleanly | `leave/<device>` | Milliseconds |
+| Daemon is killed (port closed) | `ECONNREFUSED` on next push or message | Up to 2 s |
+| Device sleeps, powers off or drops packets | 7 s without a heartbeat | About 7 s |
 
-A wrong conclusion (a stale Will, a lost heartbeat) is corrected by the next
-heartbeat, within 2 s.
+A wrong conclusion (a lost heartbeat or transient `ECONNREFUSED`) is corrected
+by the next heartbeat, within 2 s.
 
 ## Messages
 
@@ -292,14 +333,14 @@ heartbeat, within 2 s.
 | `v` | number | yes | Protocol version, `1` |
 | `id` | string | yes | Unique message ID, a ULID |
 | `from` | address | yes | The sending agent |
-| `to` | address | yes | The receiving agent; also the topic |
+| `to` | address | yes | The receiving agent; also the endpoint path |
 | `ts` | epoch ms | yes | When the sender wrote it, on the sender's clock (for display, not ordering) |
 | `kind` | string | yes | `text`, `delivered`, `undeliverable` or `read`; others may be added (receivers skip unknown ones) |
 | `body` | string or object | yes | For `text`, a string; for the others, see below |
 | `reply_to` | string | no | The `id` this answers. Required for `delivered`, `undeliverable` and `read` |
 | `steer` | boolean | no | For `text`: `true` asks the receiver to see it during its running turn, not after it (see [Clients](#clients)); absent means `false` |
 
-A whole message is at most 64 KiB encoded.
+A whole `text` message is at most 64 KiB encoded.
 
 ### Delivery
 
@@ -318,35 +359,35 @@ The budget, from the moment the agent writes the outbox file:
 | Step | At most |
 | --- | --- |
 | The daemon picks the file up | 5 s (older files are `expired`) |
-| The broker acknowledges the publish (PUBACK) | 5 s |
-| The target's daemon answers | 10 s after the PUBACK |
+| HTTP connect to the target's daemon | 5 s |
+| The target's daemon answers in the HTTP response | 10 s (server waits up to 5 s for its engine) |
 
 Sending (the sender's daemon):
 
 1. Messages from one agent to one target go out one at a time in ID order; each
-   waits only for the previous one's PUBACK, not for its outcome. Different
+   waits for the previous one's outcome before the next is sent. Different
    sender→target pairs do not wait for each other.
-2. The `from` must be `<this device>/<the outbox directory's agent>`, and the
-   file at most 5 s old by its modification time. Otherwise the daemon drops it;
-   an old one gets the outcome `expired`.
-3. A target on this device is handled locally, without MQTT: the daemon applies
+2. The `from` must be `<this device>/<the outbox directory's agent>`, `id` must
+   match the filename, and the file must be at most 5 s old by its modification
+   time. Otherwise the daemon removes it; an old `text` gets the outcome
+   `expired`.
+3. A target on this device is handled locally, without HTTP: the daemon applies
    the Receiving steps itself.
-4. If the target agent is not alive (see [Liveness](#liveness)), the daemon does
-   not publish: outcome `device-offline` or `agent-not-found`.
-5. Otherwise it records the `id` as pending, publishes with QoS 1, and reads the
-   PUBACK reason code:
-   - `0x00`: the target's daemon has it; wait for its answer.
-   - `0x10` (no matching subscribers): the target's daemon went away since its
-     last heartbeat. Outcome `device-offline`.
-   - Any other code: outcome `rejected`, with the code in `detail`.
-   - No PUBACK within 5 s: outcome `unknown`.
-6. If no answer comes within 10 s of the PUBACK: outcome `unknown`.
-7. The outbox file is removed once the `id` is pending (or the message was
-   dropped), so a restart never sends it twice.
-
-An outcome ends the `id`'s pending entry. The sender's daemon passes an answer
-from the target to the agent's inbox only while the `id` is pending: a late or
-duplicate answer (after `unknown`, or a second copy) is dropped.
+4. If the target device or agent is not alive (see [Liveness](#liveness)), the
+   daemon does not send: outcome `device-offline` or `agent-not-found`.
+5. Otherwise it removes the outbox file, records the `id` as pending, and
+   `POST`s the message to `/agent-mesh/v1/msg/<device>/<agent>`:
+   - `200 OK`: the JSON response body is validated as a `delivered` or
+     `undeliverable` answer matching `reply_to`, `from`, and `to`, and written
+     to the sender's inbox. An invalid body produces `rejected` (`HTTP 200`).
+   - Connect failure (including unknown peer, timeout, or `ECONNREFUSED`):
+     outcome `device-offline`. `ECONNREFUSED` also marks the peer not alive.
+   - `413 Payload Too Large`: outcome `too-large`.
+   - Any other non-200 HTTP status: outcome `rejected`, with `HTTP <status>` in
+     `detail`.
+   - Error or timeout after sending the request: outcome `unknown`.
+6. The outcome ends the `id`'s pending entry and releases the next queued
+   message for that sender→target pair.
 
 Receiving (the target's daemon), for a `text` message:
 
@@ -359,9 +400,9 @@ Receiving (the target's daemon), for a `text` message:
 4. Target agent not alive on this device: answered `agent-not-found`.
 5. Otherwise: written to the agent's inbox, then answered `delivered`.
 
-`delivered` and `undeliverable` messages are answers: they go to the original
-sender and are never answered themselves. A daemon writes the outcomes it makes
-for its own agents straight to their inbox, without MQTT.
+The target's daemon returns the `delivered` or `undeliverable` answer directly
+as the `200 OK` JSON response body. A daemon writes the outcomes it makes for
+its own agents straight to their inbox.
 
 The agent's own rules:
 
@@ -384,7 +425,7 @@ Other rules:
 `undeliverable` body:
 
 ```json
-{ "reason": "device-offline", "detail": "no heartbeat for 7 s" }
+{ "reason": "device-offline", "detail": "could not connect to peer" }
 ```
 
 | Field | Type | Required | Meaning |
@@ -396,8 +437,8 @@ Other rules:
 `to` the original sender, and `reply_to` the original message's `id`.
 
 A message can be wrongly reported `device-offline` or `agent-not-found` right
-after a lost heartbeat or a stale Will, until the next heartbeat corrects the
-view. It is never wrongly reported `delivered`.
+after a lost heartbeat or transient `ECONNREFUSED`, until the next heartbeat
+corrects the view. It is never wrongly reported `delivered`.
 
 ### Read receipts
 
@@ -405,13 +446,14 @@ When an agent reads a `text` message, its client writes a `read` message to
 its outbox: `to` is the text's sender, `reply_to` the text's `id`, `body` an
 empty object. A receipt is best effort:
 
-- The sending daemon applies the same `from` and age checks as for a `text`,
-  removes the file, and publishes it once with QoS 1 if the target agent is
-  alive (a target on this device is handled locally). It is not ordered with
-  the `text` messages, waits for no PUBACK, and gets no outcome; otherwise it
-  is dropped silently.
+- The sending daemon applies the same `from`, `id`, and age checks as for a
+  `text`, removes the file, and `POST`s it once to
+  `/agent-mesh/v1/msg/<device>/<agent>` if the target agent is alive (a target
+  on this device is handled locally). It is not ordered with the `text`
+  messages and gets no outcome; otherwise it is dropped silently.
 - The receiving daemon writes it to the target agent's inbox if that agent is
-  alive, and drops an `id` it saw in the last 24 hours. It is never answered.
+  alive, drops an `id` it saw in the last 24 hours, and returns
+  `204 No Content`. It is never answered.
 - The client shows a receipt only for a `text` it sent to that receipt's
   `from`, and only once.
 
@@ -423,6 +465,7 @@ Everything lives under `$AGENT_MESH_DIR`, `~/.cache/agent-mesh` by default.
 | --- | --- | --- | --- |
 | `daemon.lock` | the daemon | the daemon | Locked while a daemon runs |
 | `daemon.json` | the daemon | agents | `{ "pid", "run", "connected", "updated_at" }`, refreshed every 2 s |
+| `clients/pi/<pid>.json` | the Pi extension | the Pi extension | `{ "agent_id", "started_at" }`, persisted across `/reload` in the same process |
 | `agents/<this device>/<agent>.json` | the agent | the daemon | This device's agent records; the file's modification time is the agent's heartbeat |
 | `agents/<other device>/<agent>.json` | the daemon | agents | Records of other devices' live agents |
 | `devices/<other device>.json` | the daemon | agents | `{ "device", "alive", "last_beat_at" }`, on this device's clock |
@@ -435,8 +478,8 @@ Rules:
 - Write a file to a temporary name starting with `.tmp-` in the same directory,
   then rename it into place, so no reader sees half a file. Readers ignore
   `.tmp-*` files. (The Claude Code mod renames through `$.process.run` with
-  `mv`; its file API has no rename.) A file that still does not parse is retried
-  later.
+  `mv`; its file API has no rename. The Pi extension uses `fs.rename`.) A file
+  that still does not parse is retried later.
 - The daemon notices changes by comparing a file's content with what it last
   published, not by its modification time or by watcher events: the agent's
   5 s refresh rewrites the file without changing it.
@@ -456,7 +499,8 @@ Rules:
 
 ## Clients
 
-Recommended behavior for the Claude Code mod, outside the wire protocol:
+Recommended behavior for client plugins (Claude Code mod and Pi extension),
+outside the wire protocol:
 
 - A received `text` message goes into the agent's conversation, framed as data
   from another agent (it can carry a prompt injection, see
@@ -466,31 +510,36 @@ Recommended behavior for the Claude Code mod, outside the wire protocol:
 - `delivered` and `undeliverable` answers update the sending tool call; one
   that comes later is added to the conversation, as is a `read` receipt. They
   do not start a turn on their own.
-- Everything the mod puts into the conversation is an
-  `<agent-mesh-event type="…">` element: `message` (a text waits in the
-  inbox; `steer="true"` for a steered one), `receipt` (`status="delivered"` or
-  `"read"`) or `error` (`reason="…"`, an undeliverable outcome). Attribute
-  values are only validated words, IDs, addresses and times.
+- What the plugin puts into the conversation is a plain sentence of its own,
+  with only validated words, IDs, addresses and times in it: a text waits in
+  the inbox (urgent for a steered one), a message was delivered or read, or an
+  undeliverable outcome and its reason.
+- Only interactive sessions register as top-level mesh agents (for Pi:
+  `hasUI === true` and mode undefined or `"tui"`, excluding `pi -p`, RPC, and
+  subagents).
 
 ## Versioning
 
 - Additive changes stay in v1: new optional fields, new `data` keys, new message
   kinds and reasons. Readers ignore what they do not know.
 - Anything else (renamed or removed fields, changed meaning, new required
-  fields) moves to a new root, `agent-mesh/v2`. A daemon may serve both roots
-  during a migration.
+  fields) moves to a new path root, `/agent-mesh/v2`. A daemon may serve both
+  roots during a migration.
 
 ## Security
 
-There is no authentication. Anyone who can reach the broker can read every
-record and message and publish as any device or agent, including forged `from`
-addresses, `leave`s and answers. This is acceptable only because:
+There is no TLS and no application-layer authentication. Any host whose source
+IP is in the allowlist and can reach port `7788` can send records and messages
+as any device or agent, including forged `from` addresses, `leave`s and answers.
+This is acceptable only because:
 
-- the broker listens only on the tailnet, and the tailnet's access rules should
-  let only the user's own devices reach port 1883 on the router (not shared
-  nodes or invited users);
+- inbound connections are restricted to Tailscale (`100.64.0.0/10`,
+  `fd7a:115c:a1e0::/48`) and loopback (`127.0.0.0/8`, `::1/128`), and
+  WireGuard encrypts tailnet traffic;
+- tailnet access rules should let only the user's own devices reach port `7788`
+  (not shared nodes or invited users);
 - records and messages carry nothing secret. Note that `name`, `cwd`, titles and
-  tmux paths are visible to every device.
+  tmux paths are visible to every peer device.
 
 A received message is untrusted input: it must not run anything without the
 user's approval, and an agent that reads it treats it as data, not
@@ -498,25 +547,25 @@ instructions.
 
 ## Not in v1
 
-- Broker users and ACLs (per-device permissions). Conventions plus the tailnet
-  access rules stand in for them.
+- Application-layer authentication, TLS, or per-device ACLs. The source-IP
+  allowlist plus tailnet access rules stand in for them.
 - Broadcast or device-wide messages.
-- Clients other than `claude-code`. Any client can join by writing agent records
-  and reading its inbox.
+- Dynamic peer discovery beyond `AGENT_MESH_PEERS`.
 
 ## Implementation status
 
-The current daemon (bash, a `mosquitto_pub` per publish, one `mosquitto_sub`)
-and mod implement an earlier draft: retained records named by session ID, a
-subscription to `agent-mesh/v1/#`, a `pid` check every 10 s, and none of the
-heartbeats, events, messages, lock, `daemon.json` or atomic writes above. The
-device name comes from `AGENT_MESH_HOST`.
+Protocol v1 is implemented with:
 
-Before the mod is rewritten, check that `$.state` keeps the agent ID across
-`/clear`, `/resume` and a worker respawn, not only a hot reload. If it does not,
-the mod keeps the agent ID in a file named by its process ID (`CLAUDE_PID` from
-`$.process.hookEnv()`).
-
-v1 replaces the daemon with a small resident Python 3 program using paho-mqtt
-(packaged with Nix from nixpkgs): it holds one connection, sends heartbeats on a
-timer that nothing else can block, and reads PUBACK reason codes directly.
+- **Daemon** (`./daemon`, Python 3 using the standard library HTTP server/client
+  and `psutil`, packaged via Nix): brokerless P2P HTTP/1.1 transport on port
+  `7788` with the Tailscale/loopback source-IP allowlist, per-peer coalescing
+  state workers with `(1, 2, 4, 5)` s backoff, `ECONNREFUSED` fast offline
+  detection, 7 s heartbeat timeout, synchronous `200 OK` message answers (`204`
+  for `read`), local `daemon.lock` / `daemon.json`, atomic writes, and
+  `agent-mesh-status`.
+- **Claude Code plugin** (`./plugins/claude`, `client_type: "claude-code"`):
+  loaded via `CLAUDE_CODE_PLUGIN_DIRS` in `programs.claude-code.settings.env`.
+- **Pi plugin** (`./plugins/pi`, `client_type: "pi"`): persists process
+  identity in `$AGENT_MESH_DIR/clients/pi/<pid>.json`, refreshes records every
+  5 s, reports `busy`/`idle`/`waiting` (for `ask_user`)/`ended`, and detects
+  tmux location.

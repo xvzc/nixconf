@@ -9,6 +9,40 @@ export function isDeviceName(value: string): boolean {
   return DEVICE_PATTERN.test(value)
 }
 
+// Resolves config.json path: AGENT_MESH_CONFIG, else $XDG_CONFIG_HOME/agent-mesh/config.json,
+// else $HOME/.config/agent-mesh/config.json.
+export function resolveConfigPath(explicit: string, xdgConfigHome: string, home: string): string {
+  const e = explicit.trim()
+  if (e !== '') return e === '~' || e.startsWith('~/') ? `${home}${e.slice(1)}` : e
+  const xdg = xdgConfigHome.trim()
+  if (xdg !== '') {
+    const base = xdg === '~' || xdg.startsWith('~/') ? `${home}${xdg.slice(1)}` : xdg
+    return `${base}/agent-mesh/config.json`
+  }
+  return `${home}/.config/agent-mesh/config.json`
+}
+
+// Loads { device, root } from config.json, falling back to AGENT_MESH_DEVICE / AGENT_MESH_DIR
+// when no config file is present.
+export async function loadClientConfig($: EngineInterface): Promise<{ device: string; root: string }> {
+  const home = (await $.env.get('HOME')) ?? ''
+  const cfgPath = resolveConfigPath(
+    (await $.env.get('AGENT_MESH_CONFIG')) ?? '',
+    (await $.env.get('XDG_CONFIG_HOME')) ?? '',
+    home,
+  )
+  const raw = await readJson($, cfgPath)
+  if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>
+    const device = typeof obj.device === 'string' ? obj.device : ''
+    const dir = typeof obj.dir === 'string' ? obj.dir : ''
+    return { device, root: resolveRoot(dir, home) }
+  }
+  const device = (await $.env.get('AGENT_MESH_DEVICE')) ?? ''
+  const root = resolveRoot((await $.env.get('AGENT_MESH_DIR')) ?? '', home)
+  return { device, root }
+}
+
 // $AGENT_MESH_DIR as the daemon resolves it: empty or unset is
 // $HOME/.cache/agent-mesh, and a leading `~` or `~/` is $HOME.
 export function resolveRoot(configured: string, home: string): string {

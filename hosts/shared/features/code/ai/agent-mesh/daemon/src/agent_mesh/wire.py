@@ -81,22 +81,16 @@ def parse_topic(topic: str) -> Topic:
     return Topic(kind, device, agent)
 
 
-def subscription_filters(device: str) -> list[str]:
-    """The seven filters a daemon subscribes to, and nothing else."""
-    if not is_device_name(device):
-        raise WireError(f"invalid device name {device!r}")
-    return [
-        f"{ROOT}/{suffix}"
-        for suffix in (
-            "hello/+",
-            "beat/+",
-            "leave/+",
-            "join/+/+",
-            "state/+/+",
-            "leave/+/+",
-            f"msg/{device}/+",
-        )
-    ]
+def build_path(kind: str, device: str, agent: Optional[str] = None) -> str:
+    """The HTTP URL path `/agent-mesh/v1/...` for a protocol topic."""
+    return "/" + build_topic(kind, device, agent)
+
+
+def parse_path(path: str) -> Topic:
+    """Map an HTTP URL path `/agent-mesh/v1/...` to its Topic parts; raise WireError otherwise."""
+    if not path.startswith("/"):
+        raise WireError(f"path must start with '/': {path!r}")
+    return parse_topic(path[1:])
 
 
 def format_address(device: str, agent: str) -> str:

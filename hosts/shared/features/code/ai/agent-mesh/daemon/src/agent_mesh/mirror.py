@@ -182,6 +182,7 @@ class Mirror:
             self._clean_inbox(self._inbox_dir(name))
         self._remove_stale_tmp_files(self._root / "agents" / self._device)
         self._remove_stale_tmp_files(self._root / "clients" / "claude-code")
+        self._remove_stale_tmp_files(self._root / "clients" / "pi")
         outbox = self._root / "outbox"
         if outbox.is_dir():
             for entry in outbox.iterdir():

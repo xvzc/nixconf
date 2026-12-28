@@ -1,6 +1,6 @@
 """Message delivery as pure state machines: the sender's and the receiver's side of the protocol.
 
-Neither class does I/O. Each call returns actions (publish, write an inbox file, remove an
+Neither class does I/O. Each call returns actions (HTTP send, write an inbox file, remove an
 outbox file) for the engine to carry out, and time comes from an injected monotonic clock.
 """
 
@@ -10,10 +10,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, Protocol, Union
 
 from .config import (
-    ANSWER_TIMEOUT_S,
     DEDUPE_TTL_S,
     OUTBOX_MAX_AGE_S,
-    PUBACK_TIMEOUT_S,
     RATE_MAX,
     RATE_WINDOW_S,
 )
@@ -26,7 +24,7 @@ from .wire import (
     UNDELIVERABLE,
     WireError,
     build_message,
-    build_topic,
+    build_path,
     decode_payload,
     encode_payload,
     format_address,
@@ -44,9 +42,10 @@ RATE_LIMITED = "rate-limited"
 REJECTED = "rejected"
 UNKNOWN = "unknown"
 
-# PUBACK reason codes the protocol gives a meaning to.
-PUBACK_SUCCESS = 0x00
-PUBACK_NO_MATCHING_SUBSCRIBERS = 0x10
+# HTTP delivery failure kinds reported to `Sender.on_http_failure`.
+FAIL_CONNECT = "connect"
+FAIL_HTTP_STATUS = "http-status"
+FAIL_AFTER_SEND = "after-send"
 
 _ANSWER_KINDS = (DELIVERED, UNDELIVERABLE)
 
@@ -67,15 +66,17 @@ class Liveness(Protocol):
 
 
 @dataclass(frozen=True)
-class Publish:
-    """Publish `payload` on `topic` with QoS 1.
+class SendHttp:
+    """POST `payload` to `path` on `device`.
 
-    With `puback_for` set, the engine reports the PUBACK through `Sender.on_puback(puback_for, ...)`.
+    With `message_id` set, the engine reports the outcome through `Sender.on_http_answer`
+    or `Sender.on_http_failure`. Without it (a `read` receipt), the request is best effort.
     """
 
-    topic: str
+    device: str
+    path: str
     payload: bytes
-    puback_for: Optional[str] = None
+    message_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,7 @@ class RemoveOutbox:
     message_id: str
 
 
-Action = Union[Publish, WriteInbox, RemoveOutbox]
+Action = Union[SendHttp, WriteInbox, RemoveOutbox]
 
 
 def _build_answer(
@@ -117,13 +118,11 @@ def _undeliverable_body(reason: str, detail: Optional[str] = None) -> dict:
 class _Pending:
     message: dict
     pair: tuple[str, str]
-    awaiting_puback: bool
-    deadline: float
 
 
 @dataclass
 class _Pair:
-    """Messages of one sender->target pair: waiting ones by ID, and the one awaiting its PUBACK."""
+    """Messages of one sender->target pair: waiting ones by ID, and the one currently in flight."""
 
     queue: dict[str, dict]
     in_flight: Optional[str] = None
@@ -154,22 +153,22 @@ class Receiver:
         # id -> expiry of the `read` receipts delivered, in expiry order.
         self._seen_reads: dict[str, float] = {}
 
-    def handle(self, raw: bytes) -> list[Action]:
-        """Handle a message addressed to this device. Only `text` and `read` are acted on."""
+    def handle(self, raw: bytes) -> tuple[list[WriteInbox], Optional[dict]]:
+        """Handle a message addressed to this device; return `(inbox_writes, answer_or_none)`."""
         try:
             message = validate_message(decode_payload(raw), device=self._device)
         except WireError:
-            return []
+            return [], None
         if message["kind"] == READ:
-            return self._handle_read(message)
+            return self._handle_read(message), None
         if message["kind"] != TEXT:
-            return []
+            return [], None
 
         now = self._clock()
         self._forget_expired(now)
         seen = self._seen.get(message["id"])
         if seen is not None:
-            return self._route_answer(seen[1])
+            return [], seen[1]
 
         _, target_agent = parse_address(message["to"])
         if is_too_large(raw):
@@ -181,17 +180,17 @@ class Receiver:
         else:
             reason = None
 
-        actions: list[Action] = []
+        writes: list[WriteInbox] = []
         if reason is None:
-            actions.append(WriteInbox(target_agent, message))
+            writes.append(WriteInbox(target_agent, message))
             answer = _build_answer(self._ids, self._wall_clock_ms, message, DELIVERED, {})
         else:
             body = _undeliverable_body(reason, detail)
             answer = _build_answer(self._ids, self._wall_clock_ms, message, UNDELIVERABLE, body)
         self._seen[message["id"]] = (now + DEDUPE_TTL_S, answer)
-        return actions + self._route_answer(answer)
+        return writes, answer
 
-    def _handle_read(self, message: dict) -> list[Action]:
+    def _handle_read(self, message: dict) -> list[WriteInbox]:
         """Write a receipt to the inbox of its live target; drop it silently otherwise."""
         now = self._clock()
         while self._seen_reads:
@@ -223,17 +222,9 @@ class Receiver:
         arrivals.append(now)
         return limited
 
-    def _route_answer(self, answer: dict) -> list[Action]:
-        """Straight to the inbox for an agent of this device, otherwise over MQTT."""
-        sender_device, sender_agent = parse_address(answer["to"])
-        if sender_device == self._device:
-            return [WriteInbox(sender_agent, answer)]
-        topic = build_topic(MSG, sender_device, sender_agent)
-        return [Publish(topic, encode_payload(answer))]
-
 
 class Sender:
-    """The sender's daemon: orders, publishes and tracks each outbox message until it has an outcome."""
+    """The sender's daemon: orders, sends and tracks each outbox message until it has an outcome."""
 
     def __init__(
         self,
@@ -286,7 +277,12 @@ class Sender:
 
         target_device, _ = parse_address(message["to"])
         if target_device == self._device:
-            return [remove] + self._receiver.handle(encode_payload(message))
+            writes, answer = self._receiver.handle(encode_payload(message))
+            actions: list[Action] = [remove, *writes]
+            if answer is not None:
+                _, sender_agent = parse_address(answer["to"])
+                actions.append(WriteInbox(sender_agent, answer))
+            return actions
 
         self._pairs.setdefault(pair_key, _Pair(queue={})).queue[message_id] = message
         return self._drain(pair_key)
@@ -297,72 +293,56 @@ class Sender:
             return [remove]
         target_device, target_agent = parse_address(message["to"])
         if target_device == self._device:
-            return [remove] + self._receiver.handle(encode_payload(message))
+            writes, _ = self._receiver.handle(encode_payload(message))
+            return [remove, *writes]
         if not (
             self._liveness.is_device_alive(target_device)
             and self._liveness.has_agent(target_device, target_agent)
         ):
             return [remove]
-        topic = build_topic(MSG, target_device, target_agent)
-        return [remove, Publish(topic, encode_payload(message))]
+        path = build_path(MSG, target_device, target_agent)
+        return [remove, SendHttp(target_device, path, encode_payload(message))]
 
-    def on_puback(self, message_id: str, reason_code: Optional[int]) -> list[Action]:
-        """The PUBACK's reason code for a published message, or None if it never came."""
+    def on_http_answer(self, message_id: str, raw_body: bytes) -> list[Action]:
+        """Handle a 200 OK HTTP response body for a tracked `text` message."""
         pending = self._pending.get(message_id)
-        if pending is None or not pending.awaiting_puback:
+        if pending is None:
             return []
-        if reason_code == PUBACK_SUCCESS:
-            pending.awaiting_puback = False
-            pending.deadline = self._clock() + ANSWER_TIMEOUT_S
-            return self._release(pending)
-        if reason_code is None:
-            outcome = (UNKNOWN, "no PUBACK in 5 s")
-        elif reason_code == PUBACK_NO_MATCHING_SUBSCRIBERS:
-            outcome = (DEVICE_OFFLINE, "no matching subscribers")
-        else:
-            outcome = (REJECTED, f"PUBACK reason code 0x{reason_code:02x}")
-        return self._finish(pending, self._outcome(pending.message, *outcome))
-
-    def on_answer(self, answer: dict) -> list[Action]:
-        """An answer (`delivered` or `undeliverable`) that arrived from another device."""
         try:
-            validate_message(answer)
+            answer = validate_message(decode_payload(raw_body))
         except WireError:
-            return []
-        if answer["kind"] not in _ANSWER_KINDS:
-            return []
-        pending = self._pending.get(answer["reply_to"])
-        # Anyone can publish to our topic: only the target's own answer counts.
+            return self._finish(pending, self._outcome(pending.message, REJECTED, "HTTP 200"))
         if (
-            pending is None
+            answer["kind"] not in _ANSWER_KINDS
+            or answer["reply_to"] != message_id
             or answer["from"] != pending.message["to"]
             or answer["to"] != pending.message["from"]
         ):
-            return []
+            return self._finish(pending, self._outcome(pending.message, REJECTED, "HTTP 200"))
         _, sender_agent = parse_address(pending.message["from"])
         return self._finish(pending, WriteInbox(sender_agent, answer))
 
-    def tick(self) -> list[Action]:
-        """Apply the PUBACK and answer timeouts that are due."""
-        now = self._clock()
-        actions: list[Action] = []
-        due = sorted(
-            (pending for pending in self._pending.values() if pending.deadline <= now),
-            key=lambda pending: pending.deadline,
-        )
-        for pending in due:
-            if pending.message["id"] not in self._pending:
-                continue
-            if pending.awaiting_puback:
-                actions += self.on_puback(pending.message["id"], None)
+    def on_http_failure(
+        self,
+        message_id: str,
+        kind: str,
+        status: Optional[int] = None,
+        detail: Optional[str] = None,
+    ) -> list[Action]:
+        """Handle a transport or non-200 HTTP failure for a tracked `text` message."""
+        pending = self._pending.get(message_id)
+        if pending is None:
+            return []
+        if kind == FAIL_CONNECT:
+            outcome = (DEVICE_OFFLINE, detail or "could not connect to peer")
+        elif kind == FAIL_HTTP_STATUS:
+            if status == 413:
+                outcome = (TOO_LARGE, detail or "HTTP 413")
             else:
-                outcome = self._outcome(pending.message, UNKNOWN, "no answer in 10 s")
-                actions += self._finish(pending, outcome)
-        return actions
-
-    def next_deadline(self) -> Optional[float]:
-        """The earliest time `tick` has work, on the injected clock."""
-        return min((pending.deadline for pending in self._pending.values()), default=None)
+                outcome = (REJECTED, f"HTTP {status}")
+        else:
+            outcome = (UNKNOWN, detail or "no response after sending")
+        return self._finish(pending, self._outcome(pending.message, *outcome))
 
     def _outcome(self, message: dict, reason: str, detail: str) -> WriteInbox:
         answer = _build_answer(
@@ -388,7 +368,7 @@ class Sender:
         return self._drain(pending.pair)
 
     def _drain(self, pair_key: tuple[str, str]) -> list[Action]:
-        """Send queued messages in ID order until one is awaiting its PUBACK."""
+        """Send queued messages in ID order until one is in flight."""
         outbox_agent, target = pair_key
         pair = self._pairs[pair_key]
         target_device, target_agent = parse_address(target)
@@ -402,12 +382,12 @@ class Sender:
             elif not self._liveness.has_agent(target_device, target_agent):
                 actions.append(self._outcome(message, AGENT_NOT_FOUND, "agent not on its device"))
             else:
-                self._pending[message_id] = _Pending(
-                    message, pair_key, True, self._clock() + PUBACK_TIMEOUT_S
-                )
+                self._pending[message_id] = _Pending(message, pair_key)
                 pair.in_flight = message_id
-                topic = build_topic(MSG, target_device, target_agent)
-                actions.append(Publish(topic, encode_payload(message), puback_for=message_id))
+                path = build_path(MSG, target_device, target_agent)
+                actions.append(
+                    SendHttp(target_device, path, encode_payload(message), message_id=message_id)
+                )
         if pair.in_flight is None:
             del self._pairs[pair_key]
         return actions

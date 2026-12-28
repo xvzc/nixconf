@@ -187,8 +187,8 @@ const SENT = '01:45:00+09:00'
 const notice = ({ isReply = false, isUrgent = false, more = '' } = {}) => {
   const about = `${isReply ? ', a reply to one of your messages' : ''}, sent at ${SENT}`
   return isUrgent
-    ? `<agent-mesh-event type="message" steer="true">You have an urgent message in your agent-mesh inbox${about}. It may change what you are doing: read it now with the \`mcp__agent-mesh__inbox\` tool, before you go on.${more}</agent-mesh-event>`
-    : `<agent-mesh-event type="message">You have a new message in your agent-mesh inbox${about}. Read it with the \`mcp__agent-mesh__inbox\` tool.${more}</agent-mesh-event>`
+    ? `You have an urgent message in your agent-mesh inbox${about}. It may change what you are doing: read it now with the \`mcp__agent-mesh__inbox\` tool, before you go on.${more}`
+    : `You have a new message in your agent-mesh inbox${about}. Read it with the \`mcp__agent-mesh__inbox\` tool.${more}`
 }
 
 type Turns = {
@@ -763,13 +763,13 @@ test('a late undeliverable is added to the conversation', async ($, on) => {
   await w.advance(1000)
 
   expect(w.appended()).toEqual([
-    `<agent-mesh-event type="error" reason="device-offline" id="${id}" to="${REMOTE}">Your message ${id} to ${REMOTE} was not delivered: device-offline.</agent-mesh-event>`,
+    `Your message ${id} to ${REMOTE} was not delivered: device-offline.`,
   ])
   expect(w.toasts).toEqual([])
 })
 
 const delivered = (id: string) =>
-  `<agent-mesh-event type="receipt" status="delivered" id="${id}" to="${REMOTE}">Your message ${id} to ${REMOTE} was delivered at ${SENT}.</agent-mesh-event>`
+  `Your message ${id} to ${REMOTE} was delivered at ${SENT}.`
 
 test('a late delivered is added to the conversation as a receipt, at the time of the answer', async ($, on) => {
   const w = world(on)
@@ -828,7 +828,7 @@ test('no outcome within 20 s gives unknown', async ($, on) => {
 
   await w.advance(4000)
   expect(w.appended()).toEqual([
-    `<agent-mesh-event type="error" reason="unknown" id="${id}" to="${REMOTE}">Your message ${id} to ${REMOTE} has an unknown outcome; it may or may not have been delivered.</agent-mesh-event>`,
+    `Your message ${id} to ${REMOTE} has an unknown outcome; it may or may not have been delivered.`,
   ])
 })
 
@@ -840,7 +840,7 @@ test('a changed daemon run gives unknown', async ($, on) => {
   await w.clock.advance(1000)
 
   expect(w.appended().length).toBe(1)
-  expect(w.appended()[0]).toContain(`id="${id}"`)
+  expect(w.appended()[0]).toContain(`Your message ${id} to `)
   expect(w.appended()[0]).toContain('has an unknown outcome')
 })
 
@@ -1091,7 +1091,7 @@ const read = (id: string, replyTo: string, extra: Record<string, unknown> = {}) 
   ...extra,
 })
 const readReceipt = (id: string) =>
-  `<agent-mesh-event type="receipt" status="read" id="${id}" to="${REMOTE}">Your message ${id} to ${REMOTE} was read at ${READ_AT}.</agent-mesh-event>`
+  `Your message ${id} to ${REMOTE} was read at ${READ_AT}.`
 
 test('reading messages sends each sender a read receipt through the outbox', async ($, on) => {
   const w = world(on)
@@ -1154,6 +1154,6 @@ test('a read receipt for a message not sent to its reader, or not sent at all, i
   w.put(keyOf(2), read(idOf(2), idOf(77)))
   w.put(keyOf(3), read(idOf(3), 'not an id'))
   await w.advance(1000)
-  expect(w.appended().filter(row => row.includes('status="read"'))).toEqual([])
+  expect(w.appended().filter(row => row.includes(' was read'))).toEqual([])
   expect(w.files.get(`${w.inboxDir()}/.cursor`)).toBe(keyOf(3))
 })

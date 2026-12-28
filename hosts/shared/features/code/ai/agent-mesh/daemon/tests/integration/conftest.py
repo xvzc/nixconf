@@ -1,8 +1,6 @@
-"""Fixtures for the integration tests: a local mosquitto, daemons run from source, and fake agents.
+"""Fixtures for the integration tests: real P2P HTTP daemons over 127.0.0.1 and fake agents."""
 
-Everything talks to 127.0.0.1 only. The tests need `mosquitto` on PATH and are skipped without it.
-"""
-
+import http.client
 import json
 import os
 import shutil
@@ -16,9 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
-import paho.mqtt.client as paho
 import pytest
-from paho.mqtt.enums import CallbackAPIVersion
 
 from agent_mesh.ulid import MonotonicUlid
 
@@ -88,57 +84,44 @@ def pytest_runtest_makereport(item, call):
             report.sections.append((f"daemon log {name}", text))
 
 
-class Broker:
-    """A mosquitto on a free port that can be stopped and started again on the same port."""
-
-    def __init__(self, directory: Path) -> None:
-        self.port = free_port()
-        self._config = directory / "mosquitto.conf"
-        self._config.write_text(
-            f"listener {self.port} 127.0.0.1\nallow_anonymous true\npersistence false\n"
-        )
-        self._proc: Optional[subprocess.Popen] = None
-
-    def start(self) -> None:
-        self._proc = subprocess.Popen(
-            ["mosquitto", "-c", str(self._config)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        def accepts() -> bool:
-            try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
-                    return True
-            except OSError:
-                return False
-
-        wait_for(accepts, 10, "mosquitto to listen")
-
-    def stop(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.kill()
-            self._proc.wait()
-        self._proc = None
-
-
 class Daemon:
     """`python -m agent_mesh` from source for one device, with its log in a file."""
 
-    def __init__(self, device: str, directory: Path, port: int, log_path: Path) -> None:
+    def __init__(
+        self, device: str, directory: Path, port: int, peers: str, log_path: Path
+    ) -> None:
         self.device = device
         self.directory = directory
+        self.port = port
+        self.peers = peers
         self.log_path = log_path
+        peer_list = []
+        for entry in (p.strip() for p in peers.split(",") if p.strip()):
+            if "=" in entry:
+                p_dev, _, p_url = entry.partition("=")
+                peer_list.append({"device": p_dev.strip(), "url": p_url.strip()})
+            else:
+                peer_list.append(entry)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.config_path = directory / "config.json"
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "device": device,
+                    "bind": "127.0.0.1",
+                    "port": port,
+                    "peers": peer_list,
+                    "dir": str(directory),
+                    "log_level": "DEBUG",
+                }
+            ),
+            encoding="utf-8",
+        )
         self._env = {
             **os.environ,
-            # The inherited path carries the dependencies when they are not installed.
             "PYTHONPATH": os.pathsep.join(filter(None, [str(SOURCE_DIR), os.environ.get("PYTHONPATH")])),
             "PYTHONDONTWRITEBYTECODE": "1",
-            "AGENT_MESH_DEVICE": device,
-            "AGENT_MESH_BROKER": "127.0.0.1",
-            "AGENT_MESH_PORT": str(port),
-            "AGENT_MESH_DIR": str(directory),
-            "AGENT_MESH_LOG_LEVEL": "DEBUG",
+            "AGENT_MESH_CONFIG": str(self.config_path),
         }
         self.proc: Optional[subprocess.Popen] = None
 
@@ -153,7 +136,11 @@ class Daemon:
         return read_json(self.directory / "daemon.json")
 
     def wait_connected(self, timeout: float = 10) -> None:
-        wait_for(lambda: (self.daemon_json() or {}).get("connected") is True, timeout, f"{self.device} to connect")
+        wait_for(
+            lambda: (self.daemon_json() or {}).get("connected") is True,
+            timeout,
+            f"{self.device} to start",
+        )
 
     def wait_exit(self, timeout: float) -> int:
         return self.proc.wait(timeout=timeout)
@@ -172,6 +159,23 @@ class Daemon:
         if self.running():
             self.proc.kill()
             self.proc.wait()
+
+    def post_http(self, suffix: str, payload: dict) -> tuple[int, Optional[dict]]:
+        """Send a raw HTTP POST to this daemon's `/agent-mesh/v1/<suffix>` endpoint."""
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5.0)
+        try:
+            conn.request(
+                "POST",
+                f"/{ROOT}/{suffix}",
+                body=raw,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+            return resp.status, json.loads(body) if body else None
+        finally:
+            conn.close()
 
     # What the daemon wrote for its agents.
 
@@ -192,11 +196,30 @@ class Daemon:
     def answer_to(self, agent_id: str, message_id: str) -> Optional[dict]:
         return next((m for m in self.inbox(agent_id) if m.get("reply_to") == message_id), None)
 
-    def send_text(self, agent_id: str, target: str, body: str = "hello", message_id: Optional[str] = None) -> str:
+    def send_text(
+        self, agent_id: str, target: str, body: str = "hello", message_id: Optional[str] = None
+    ) -> str:
         message_id = message_id or new_ulid()
         write_json_atomic(
             self.directory / "outbox" / agent_id / f"{message_id}.json",
             text_message(message_id, f"{self.device}/{agent_id}", target, body),
+        )
+        return message_id
+
+    def send_read(self, agent_id: str, target: str, reply_to: str) -> str:
+        message_id = new_ulid()
+        write_json_atomic(
+            self.directory / "outbox" / agent_id / f"{message_id}.json",
+            {
+                "v": 1,
+                "id": message_id,
+                "from": f"{self.device}/{agent_id}",
+                "to": target,
+                "ts": int(time.time() * 1000),
+                "kind": "read",
+                "body": {},
+                "reply_to": reply_to,
+            },
         )
         return message_id
 
@@ -278,61 +301,28 @@ class FakeAgent:
             self.process.wait()
 
 
-class RawClient:
-    """A bare paho MQTT 5 client that records what it receives."""
-
-    def __init__(self, port: int) -> None:
-        self.messages: list[tuple[str, bytes]] = []
-        self._lock = threading.Lock()
-        self._subscribed = threading.Event()
-        self._client = paho.Client(
-            CallbackAPIVersion.VERSION2, client_id=f"raw-{uuid.uuid4().hex[:8]}", protocol=paho.MQTTv5
-        )
-        self._client.on_message = self._on_message
-        self._client.on_subscribe = lambda *args: self._subscribed.set()
-        self._client.connect("127.0.0.1", port)
-        self._client.loop_start()
-
-    def _on_message(self, client, userdata, message) -> None:
-        with self._lock:
-            self.messages.append((message.topic, message.payload))
-
-    def subscribe(self, topic_filter: str) -> None:
-        self._subscribed.clear()
-        self._client.subscribe(f"{ROOT}/{topic_filter}", qos=1)
-        assert self._subscribed.wait(10), "no SUBACK"
-
-    def publish(self, topic: str, payload: dict, qos: int = 1) -> None:
-        info = self._client.publish(f"{ROOT}/{topic}", json.dumps(payload), qos=qos)
-        info.wait_for_publish(10)
-
-    def received(self, topic_prefix: str = "") -> list[dict]:
-        with self._lock:
-            return [
-                json.loads(payload)
-                for topic, payload in self.messages
-                if topic.startswith(f"{ROOT}/{topic_prefix}")
-            ]
-
-    def close(self) -> None:
-        self._client.disconnect()
-        self._client.loop_stop()
-
-
 class Mesh:
-    """A broker plus factories for daemons, fake agents and raw clients; `close()` kills them all."""
+    """Factories for P2P HTTP daemons and fake agents; `close()` kills them all."""
 
     def __init__(self, directory: Path, item) -> None:
         self.directory = directory
         self._item = item
-        self.broker = Broker(directory)
         self._daemons: list[Daemon] = []
         self._agents: list[FakeAgent] = []
-        self._clients: list[RawClient] = []
 
-    def daemon(self, device: str, name: Optional[str] = None) -> Daemon:
+    def daemon(
+        self,
+        device: str,
+        *,
+        port: Optional[int] = None,
+        peers: str = "",
+        name: Optional[str] = None,
+    ) -> Daemon:
         name = name or device
-        daemon = Daemon(device, self.directory / name, self.broker.port, self.directory / f"{name}.log")
+        port = port or free_port()
+        daemon = Daemon(
+            device, self.directory / name, port, peers, self.directory / f"{name}.log"
+        )
         self._daemons.append(daemon)
         self._item.mesh_logs.append((name, daemon.log_path))
         return daemon.start()
@@ -342,39 +332,32 @@ class Mesh:
         self._agents.append(agent)
         return agent
 
-    def client(self) -> RawClient:
-        client = RawClient(self.broker.port)
-        self._clients.append(client)
-        return client
-
     def pair(self) -> tuple[Daemon, Daemon]:
-        """Daemons `test-a` and `test-b`, each seeing the other as alive."""
-        a, b = self.daemon("test-a"), self.daemon("test-b")
-        wait_for(lambda: a.device_alive("test-b") and b.device_alive("test-a"), 15, "both devices to see each other")
+        """Daemons `test-a` and `test-b` peered with each other over 127.0.0.1."""
+        port_a, port_b = free_port(), free_port()
+        peers = f"test-a=http://127.0.0.1:{port_a},test-b=http://127.0.0.1:{port_b}"
+        a = self.daemon("test-a", port=port_a, peers=peers)
+        b = self.daemon("test-b", port=port_b, peers=peers)
+        wait_for(
+            lambda: a.device_alive("test-b") and b.device_alive("test-a"),
+            10,
+            "both devices to see each other",
+        )
         return a, b
 
     def close(self) -> None:
-        for client in self._clients:
-            try:
-                client.close()
-            except Exception:
-                pass
         for agent in self._agents:
             agent.close()
         for daemon in self._daemons:
             daemon.stop_quietly()
-        self.broker.stop()
 
 
 @pytest.fixture
 def mesh(request):
-    if shutil.which("mosquitto") is None:
-        pytest.skip("mosquitto is not on PATH")
     request.node.mesh_logs = []
     directory = Path(tempfile.mkdtemp(prefix="agent-mesh-it-"))
     mesh = Mesh(directory, request.node)
     try:
-        mesh.broker.start()
         yield mesh
     finally:
         mesh.close()

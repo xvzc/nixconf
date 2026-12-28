@@ -18,7 +18,6 @@ python3Packages.buildPythonApplication {
 
   build-system = [ python3Packages.hatchling ];
   dependencies = with python3Packages; [
-    paho-mqtt
     psutil
   ];
   nativeCheckInputs = [ python3Packages.pytestCheckHook ];

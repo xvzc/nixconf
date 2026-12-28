@@ -1,49 +1,50 @@
 # agent-mesh: shares agent sessions' state (busy/idle/waiting) and messages
-# between devices. The Claude Code plugin (./plugins/claude) writes this
-# device's agents as files; the daemon (./daemon, protocol v1 in PROTOCOL.md)
-# relays them through the MQTT broker on the router and writes the other
+# between devices. Client plugins (./plugins/claude, ./plugins/pi) and the
+# daemon (./daemon, protocol v1 in PROTOCOL.md) all read their configuration
+# from ~/.config/agent-mesh/config.json. The daemon exchanges records directly
+# with peer daemons over P2P HTTP on Tailscale (:7788) and writes the other
 # devices' records beside them, in ~/.cache/agent-mesh/.
-#
-# The broker (mosquitto on OpenWrt, reached over Tailscale) is set up by hand:
-# mosquitto listens on localhost:1883, and Tailscale Serve exposes it to the
-# tailnet. If daemons log "could not connect to the broker" while the router is
-# up, check `tailscale serve status` on the router, and if it is empty, run:
-#
-#   tailscale serve --bg --tcp 1883 tcp://localhost:1883
 {
   ctx,
   lib,
   ...
 }:
 let
-  broker = "router.tailb7f463.ts.net";
+  tailnet = "tailb7f463.ts.net";
+  port = 7788;
+  hosts = [
+    "macbook-air-m2"
+    "nixos-desktop-01"
+    "nixos-vm-01"
+    "nixos-vm-02"
+  ];
+  peers = map (h: {
+    device = h;
+    url = "http://${h}.${tailnet}:${toString port}";
+  }) (lib.filter (h: h != ctx.host) hosts);
 in
 {
   hm.users.default =
     { config, pkgs, ... }:
     let
-      env = {
-        AGENT_MESH_DEVICE = ctx.host;
-        AGENT_MESH_BROKER = broker;
-        AGENT_MESH_DIR = "${config.xdg.cacheHome}/agent-mesh";
-      };
-
       daemon = pkgs.callPackage ./daemon/package.nix { };
+      configFile = (pkgs.formats.json { }).generate "agent-mesh-config.json" {
+        device = ctx.host;
+        bind = "0.0.0.0";
+        inherit port peers;
+        dir = "${config.xdg.cacheHome}/agent-mesh";
+        log_level = "INFO";
+      };
     in
     lib.mkMerge [
       {
-        home.packages = [
-          # mosquitto_pub and mosquitto_sub, for looking at the broker by hand.
-          pkgs.mosquitto
-          # The read-only status view (tmux F11), with the daemon's environment.
-          (pkgs.writeShellScriptBin "agent-mesh-status" ''
-            export AGENT_MESH_DEVICE=${lib.escapeShellArg env.AGENT_MESH_DEVICE}
-            export AGENT_MESH_DIR=${lib.escapeShellArg env.AGENT_MESH_DIR}
-            exec ${daemon}/bin/agent-mesh-status "$@"
-          '')
-        ];
+        home.packages = [ daemon ];
 
-        # The plugin reads these from the session's environment.
+        xdg.configFile."agent-mesh/config.json" = {
+          source = configFile;
+          force = true;
+        };
+
         programs.claude-code.settings.env = {
           CLAUDE_CODE_PLUGIN_DIRS = "${
             builtins.path {
@@ -51,7 +52,6 @@ in
               name = "agent-mesh";
             }
           }";
-          inherit (env) AGENT_MESH_DEVICE AGENT_MESH_DIR;
         };
       }
 
@@ -60,9 +60,8 @@ in
           enable = true;
           config = {
             ProgramArguments = [ (lib.getExe daemon) ];
-            EnvironmentVariables = env;
-            # Restart only after a failure: a daemon that exits 0 (takeover, or
-            # another daemon holds the lock) must stay stopped.
+            # Restart only after a failure: a daemon that exits 0 (another
+            # daemon already holds the lock) must stay stopped.
             KeepAlive.SuccessfulExit = false;
             RunAtLoad = true;
             ThrottleInterval = 5;
@@ -73,10 +72,9 @@ in
 
       (lib.mkIf ctx.isLinux {
         systemd.user.services.agent-mesh = {
-          Unit.Description = "Share agent session state between hosts over MQTT";
+          Unit.Description = "Share agent session state between hosts over P2P HTTP";
           Service = {
             ExecStart = lib.getExe daemon;
-            Environment = lib.mapAttrsToList (name: value: "${name}=${value}") env;
             Restart = "on-failure";
             RestartSec = 5;
           };

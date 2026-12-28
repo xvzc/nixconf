@@ -2,8 +2,8 @@ import type { EngineInterface, Register } from 'claude-code'
 import {
   enqueue,
   isDeviceName,
+  loadClientConfig,
   recordPath,
-  resolveRoot,
   removeFallback,
   resolveIdentity,
   saveFallback,
@@ -125,9 +125,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const result = await next(e)
     if (!e.isInteractive) return result
-    const device = (await $.env.get('AGENT_MESH_DEVICE')) ?? ''
+    const { device, root } = await loadClientConfig($)
     if (!isDeviceName(device)) return result
-    const root = resolveRoot((await $.env.get('AGENT_MESH_DIR')) ?? '', (await $.env.get('HOME')) ?? '')
     const pid = Number((await $.process.hookEnv()).CLAUDE_PID)
     if (!Number.isInteger(pid) || pid < 1) return result
 

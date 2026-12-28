@@ -1,11 +1,12 @@
-"""The daemon's core: one thread owns all state and timers, fed by MQTT events.
+"""The daemon's core: one thread owns all state and timers, fed by HTTP transport events.
 
-paho's network thread and the signal handlers only `post()` events. File I/O, the views,
-delivery and publishing all run on the thread that calls `run()`. A publish only hands
-bytes to paho, so nothing here waits on the network, and no event can hold up the
-heartbeat for longer than it takes to handle one.
+HTTP server/worker threads and signal handlers only `post()` events. File I/O, the views,
+delivery and state-push scheduling all run on the thread that calls `run()`. Outbound pushes
+are handed off to per-peer worker threads or the message pool, so nothing here blocks on
+the network.
 """
 
+from collections import deque
 import json
 import logging
 import math
@@ -14,44 +15,55 @@ import queue
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional, Protocol
+from typing import Callable, Iterable, Optional, Protocol
 
-from .config import BEAT_S, OUTBOX_MAX_AGE_S, POLL_S, RECONNECT_BACKOFF, is_ulid
-from .delivery import Action, Publish, Receiver, RemoveOutbox, Sender, WriteInbox
+from . import wire
+from .config import BEAT_S, OUTBOX_MAX_AGE_S, POLL_S, RECENT_RUNS, STOP_WAIT_S, is_ulid
+from .delivery import Action, Receiver, RemoveOutbox, SendHttp, Sender, WriteInbox
 from .files import atomic_write, list_json, read_json
+from .http import (
+    HttpMessageReceived,
+    HttpMsgAnswer,
+    HttpMsgFailure,
+    HttpStateReceived,
+    LeaveDone,
+    PeerRefused,
+)
 from .local import DirectorySource, Join, Leave, LocalAgents, State
 from .mirror import AgentRef, DeviceChange, Mirror
 from .mirror import ViewDiff as MirrorDiff
-from .mqtt import Connected, Disconnected, Published, Received, Subscribed
 from .proc import ProcessStatus, check_process
 from .ulid import MonotonicUlid
 from .view import RemoteView
-from . import wire
 
 log = logging.getLogger(__name__)
 
 CLEANUP_S = 10
-STOP_PUBACK_WAIT_S = 2
-SUBACK_WAIT_S = 10
 TIMER_LATE_WARN_S = 0.5
-SESSION_TAKEN_OVER = 0x8E
 DAEMON_JSON = "daemon.json"
 
 
-class Connection(Protocol):
-    """One connection attempt (see `mqtt.MqttConnection`); its events name it as their `connection`."""
+class Transport(Protocol):
+    """P2P HTTP transport interface (see `http.HttpTransport`)."""
 
-    def subscribe(self, filters: list[str]) -> None: ...
+    def start(self) -> None: ...
 
-    def publish(self, topic: str, payload: bytes, qos: int) -> int: ...
+    def push_hello(self, path: str, payload: bytes, peers: Optional[Iterable[str]] = None) -> None: ...
 
-    def disconnect(self) -> None: ...
+    def push_beat(self, path: str, payload: bytes, peers: Optional[Iterable[str]] = None) -> None: ...
+
+    def push_event(self, path: str, payload: bytes) -> None: ...
+
+    def push_leave(self, path: str, payload: bytes, peers: Iterable[str]) -> None: ...
+
+    def send_message(
+        self, device: str, path: str, payload: bytes, message_id: Optional[str] = None
+    ) -> None: ...
 
     def close(self) -> None: ...
 
 
-# Opens a connection that reports to the sink, with the given Will topic and payload.
-Connector = Callable[[Callable[[object], None], str, bytes], Connection]
+TransportFactory = Callable[[Callable[[object], None]], Transport]
 
 
 @dataclass(frozen=True)
@@ -116,13 +128,13 @@ class _ThrottledProcessCheck:
 
 
 class Engine:
-    """Wires the views, the mirror and delivery to one MQTT connection at a time."""
+    """Wires the views, the mirror and delivery to the P2P HTTP transport."""
 
     def __init__(
         self,
         device: str,
         directory: Path,
-        connect: Connector,
+        transport_factory: TransportFactory,
         *,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
@@ -132,7 +144,7 @@ class Engine:
     ) -> None:
         self._device = device
         self._directory = Path(directory)
-        self._connect = connect
+        self._transport_factory = transport_factory
         self._clock = clock
         self._wall_clock = wall_clock
         self._ids = ids or MonotonicUlid()
@@ -153,17 +165,15 @@ class Engine:
         self._receiver = Receiver(device, liveness, clock, self._ids, self._wall_ms)
         self._sender = Sender(device, liveness, self._receiver, clock, self._ids, self._wall_ms)
 
-        self._conn: Optional[Connection] = None
+        self._transport: Optional[Transport] = None
         self._ready = False
-        self._attempt = 0
         # One seq per run, shared by every beat, join, state, agent leave and clean device leave.
         self._seq = 0
-        # mid -> message ID, for the current connection only: a new client reuses mids.
-        self._mids: dict[int, str] = {}
         self._last_beat_at: dict[str, int] = {}
+        self._peer_runs: dict[str, str] = {}
+        self._peer_recent_runs: dict[str, deque[str]] = {}
         self._stopping = False
-        self._stop_mid: Optional[int] = None
-        # Due times on the monotonic clock: the periodic timers below, plus "reconnect" and "stop".
+        # Due times on the monotonic clock: the periodic timers below, plus "stop".
         self._timers: dict[str, float] = {}
         self._periodic = {
             "poll": (POLL_S, self._poll),
@@ -197,12 +207,19 @@ class Engine:
 
     def start(self) -> None:
         self._mirror.start()
+        self._transport = self._transport_factory(self.post)
+        self._transport.start()
+        self._ready = True
         now = self._clock()
         self._timers.update(
             poll=now, beat=now + BEAT_S, tick=now + BEAT_S, cleanup=now + CLEANUP_S
         )
         self._write_daemon_json()
-        self._open_connection()
+        log.info("ready: run %s", self.run_id)
+        hello_path = wire.build_path(wire.HELLO, self._device)
+        hello_payload = wire.encode_payload(wire.build_hello(self.run_id))
+        self._transport.push_hello(hello_path, hello_payload)
+        self._send_beat()
 
     def step(self, timeout: float) -> None:
         """Wait up to `timeout` seconds for one event, handle it, then run the timers that are due."""
@@ -217,61 +234,53 @@ class Engine:
     def handle(self, event: object) -> None:
         """Handle one event; one that fails is logged and dropped, not fatal."""
         if self.exit_code is not None:
+            if isinstance(event, HttpMessageReceived) and not event.future.done():
+                event.future.set_exception(RuntimeError("engine stopped"))
             return
         try:
             self._dispatch(event)
-        except Exception:
+        except Exception as err:
+            if isinstance(event, HttpMessageReceived) and not event.future.done():
+                event.future.set_exception(err)
             log.exception("failed to handle %s; dropping it", type(event).__name__)
 
     def _dispatch(self, event: object) -> None:
         if isinstance(event, StopRequested):
             self._begin_stop()
-            return
-        # Events of a connection already given up are stale.
-        if event.connection is not self._conn:
-            return
-        if isinstance(event, Connected):
-            self._on_connected(event)
-        elif isinstance(event, Subscribed):
-            self._on_subscribed(event)
-        elif isinstance(event, Published):
-            self._on_published(event)
-        elif isinstance(event, Received):
-            self._on_received(event)
-        elif isinstance(event, Disconnected):
-            self._on_disconnected(event)
+        elif isinstance(event, LeaveDone):
+            if self._stopping:
+                self._finish_stop()
+        elif isinstance(event, HttpStateReceived):
+            self._on_state_received(event)
+        elif isinstance(event, HttpMessageReceived):
+            self._on_message_received(event)
+        elif isinstance(event, HttpMsgAnswer):
+            self._perform(self._sender.on_http_answer(event.message_id, event.raw_body))
+        elif isinstance(event, HttpMsgFailure):
+            self._perform(
+                self._sender.on_http_failure(
+                    event.message_id, event.kind, event.status, event.detail
+                )
+            )
+        elif isinstance(event, PeerRefused):
+            self._on_peer_refused(event)
 
     def run_due(self) -> None:
         if self.exit_code is not None:
             return
         now = self._clock()
         if self._timers.get("stop", math.inf) <= now:
-            log.warning("no PUBACK for the leave within %d s; disconnecting", STOP_PUBACK_WAIT_S)
+            log.warning("leave pushes did not complete within %s s; shutting down", STOP_WAIT_S)
             self._finish_stop()
             return
-        if self._timers.get("suback", math.inf) <= now:
-            log.warning("no SUBACK within %d s; reconnecting", SUBACK_WAIT_S)
-            del self._timers["suback"]
-            self._guarded("suback", self._abandon_connection)
-        if self._timers.get("reconnect", math.inf) <= now:
-            del self._timers["reconnect"]
-            try:
-                self._open_connection()
-            except Exception:
-                log.exception("failed to open a connection; retrying")
-                self._timers["reconnect"] = now + RECONNECT_BACKOFF[-1]
         for name, (interval, work) in self._periodic.items():
             due = self._timers[name]
             if due > now:
                 continue
             if now - due > TIMER_LATE_WARN_S:
                 log.warning("timer %s ran %.2f s late", name, now - due)
-            # Set before the work, which may move it (an early beat restarts the beat timer).
             self._timers[name] = due + interval if due + interval > now else now + interval
             self._guarded(name, work)
-        deadline = self._sender.next_deadline()
-        if deadline is not None and deadline <= now:
-            self._guarded("deliveries", lambda: self._perform(self._sender.tick()))
 
     @staticmethod
     def _guarded(name: str, work: Callable[[], None]) -> None:
@@ -282,89 +291,7 @@ class Engine:
             log.exception("timer %s failed", name)
 
     def _next_wakeup(self) -> float:
-        deadline = self._sender.next_deadline()
-        return min([*self._timers.values(), *([deadline] if deadline is not None else [])])
-
-    # Connection.
-
-    def _open_connection(self) -> None:
-        will = wire.encode_payload(wire.build_leave(self.run_id))
-        self._conn = self._connect(self.post, wire.build_topic(wire.LEAVE_DEVICE, self._device), will)
-
-    def _on_connected(self, event: Connected) -> None:
-        if event.reason_code >= 0x80:
-            log.warning("broker refused the connection: reason 0x%02X", event.reason_code)
-            self._lose_connection()
-            return
-        log.info("connected; subscribing")
-        self._conn.subscribe(wire.subscription_filters(self._device))
-        self._timers["suback"] = self._clock() + SUBACK_WAIT_S
-
-    def _abandon_connection(self) -> None:
-        """Give up a connection whose subscription never completed."""
-        self._conn.disconnect()
-        self._lose_connection()
-
-    def _on_subscribed(self, event: Subscribed) -> None:
-        self._timers.pop("suback", None)
-        expected = len(wire.subscription_filters(self._device))
-        if len(event.reason_codes) != expected or any(code >= 0x80 for code in event.reason_codes):
-            log.error("subscription refused: %s", ", ".join(f"0x{c:02X}" for c in event.reason_codes))
-            self._conn.disconnect()
-            self._lose_connection()
-            return
-        self._ready = True
-        self._attempt = 0
-        log.info("ready: run %s", self.run_id)
-        self._publish(wire.build_topic(wire.HELLO, self._device), wire.build_hello(self.run_id), 1)
-        self._send_beat()
-        self._write_daemon_json()
-
-    def _on_disconnected(self, event: Disconnected) -> None:
-        if event.from_server and event.reason_code == SESSION_TAKEN_OVER:
-            log.warning("another daemon of %s took the session over (0x8E); exiting", self._device)
-            self._conn.close()
-            self._conn = None
-            self._ready = False
-            self.exit_code = 0
-            return
-        if self._stopping:
-            self._finish_stop()
-            return
-        if event.reason_code is None:
-            log.warning("could not connect to the broker")
-        else:
-            log.warning(
-                "disconnected: reason 0x%02X%s",
-                event.reason_code,
-                " from the broker" if event.from_server else "",
-            )
-        self._lose_connection()
-
-    def _lose_connection(self) -> None:
-        """Give up the current connection, treat every other device as gone, and schedule the next one."""
-        was_ready = self._ready
-        self._timers.pop("suback", None)
-        self._conn.close()
-        self._conn = None
-        self._ready = False
-        self._mids.clear()
-        self._view.own_disconnect()
-        self._sync_mirror()
-        delay = RECONNECT_BACKOFF[min(self._attempt, len(RECONNECT_BACKOFF) - 1)]
-        self._attempt += 1
-        self._timers["reconnect"] = self._clock() + delay
-        log.info("reconnecting in %s s", delay)
-        if was_ready:
-            self._write_daemon_json()
-
-    def _on_published(self, event: Published) -> None:
-        if self._stopping and event.mid == self._stop_mid:
-            self._finish_stop()
-            return
-        message_id = self._mids.pop(event.mid, None)
-        if message_id is not None:
-            self._perform(self._sender.on_puback(message_id, event.reason_code))
+        return min(self._timers.values())
 
     # Stop.
 
@@ -372,69 +299,69 @@ class Engine:
         if self._stopping:
             return
         self._stopping = True
+        self._ready = False
         log.info("stopping")
-        self._timers.pop("reconnect", None)
-        self._timers.pop("suback", None)
-        if not self._ready:
+        alive = self._view.alive_devices()
+        if not alive or self._transport is None:
             self._finish_stop()
             return
         self._seq += 1
-        payload = wire.build_leave(self.run_id, self._seq)
-        self._stop_mid = self._publish(wire.build_topic(wire.LEAVE_DEVICE, self._device), payload, 1)
-        # Nothing more goes out: a beat after the leave would make this device alive again elsewhere.
-        self._ready = False
-        self._timers["stop"] = self._clock() + STOP_PUBACK_WAIT_S
+        path = wire.build_path(wire.LEAVE_DEVICE, self._device)
+        payload = wire.encode_payload(wire.build_leave(self.run_id, self._seq))
+        self._transport.push_leave(path, payload, alive)
+        self._timers["stop"] = self._clock() + STOP_WAIT_S
 
     def _finish_stop(self) -> None:
         self._timers.pop("stop", None)
-        if self._conn is not None:
-            self._conn.disconnect()
-            self._conn.close()
-            self._conn = None
+        if self._transport is not None:
+            self._transport.close()
+            self._transport = None
         self._ready = False
         self.exit_code = 0
 
-    # Publishing.
+    # State pushes.
 
-    def _publish(self, topic: str, payload: dict, qos: int) -> int:
-        log.debug("publish %s seq=%s", topic, payload.get("seq"))
-        return self._conn.publish(topic, wire.encode_payload(payload), qos)
-
-    def _publish_numbered(self, topic: str, build: Callable[[int], dict], qos: int = 1) -> None:
-        """Publish with the run's next seq, if the connection is ready; the seq is used only if it is."""
-        if not self._ready:
+    def _send_beat(self, peers: Optional[Iterable[str]] = None) -> None:
+        if not self._ready or self._transport is None:
             return
         self._seq += 1
-        self._publish(topic, build(self._seq), qos)
-
-    def _send_beat(self) -> None:
-        if not self._ready:
-            return
         records = self._local.alive_records()
-        self._publish_numbered(
-            wire.build_topic(wire.BEAT, self._device),
-            lambda seq: wire.build_beat(self._device, self.run_id, seq, records),
-            qos=0,
-        )
-        self._timers["beat"] = self._clock() + BEAT_S
+        path = wire.build_path(wire.BEAT, self._device)
+        payload = wire.encode_payload(wire.build_beat(self._device, self.run_id, self._seq, records))
+        self._transport.push_beat(path, payload, peers=peers)
+        if peers is None:
+            self._timers["beat"] = self._clock() + BEAT_S
 
-    # Received messages.
+    def _push_event_numbered(self, path: str, build: Callable[[int], dict]) -> None:
+        if not self._ready or self._transport is None:
+            return
+        self._seq += 1
+        self._transport.push_event(path, wire.encode_payload(build(self._seq)))
 
-    def _on_received(self, event: Received) -> None:
+    # Inbound events.
+
+    def _is_new_run(self, device: str, run: str) -> bool:
+        prev = self._peer_runs.get(device)
+        recent = self._peer_recent_runs.get(device)
+        return run != prev and (recent is None or run not in recent)
+
+    def _record_run(self, device: str, run: str) -> None:
+        prev = self._peer_runs.get(device)
+        if prev is not None and prev != run:
+            recent = self._peer_recent_runs.setdefault(device, deque(maxlen=RECENT_RUNS))
+            recent.append(prev)
+        self._peer_runs[device] = run
+
+    def _on_state_received(self, event: HttpStateReceived) -> None:
+        topic = event.topic
+        payload = event.payload
+        device = topic.device
+        if device == self._device:
+            return
         try:
-            topic = wire.parse_topic(event.topic)
+            self._apply_to_view(topic, payload)
         except wire.WireError as error:
-            log.debug("ignoring message: %s", error)
-            return
-        if topic.kind == wire.MSG:
-            self._on_message(topic, event.payload)
-            return
-        if topic.device == self._device:
-            return
-        try:
-            self._apply_to_view(topic, wire.decode_payload(event.payload))
-        except wire.WireError as error:
-            log.debug("ignoring %s: %s", event.topic, error)
+            log.debug("ignoring %s: %s", topic, error)
             return
         self._sync_mirror()
 
@@ -442,11 +369,26 @@ class Engine:
         device = topic.device
         if topic.kind == wire.HELLO:
             wire.validate_hello(payload)
-            self._view.hello(device, payload["run"])
-            self._send_beat()
+            run = payload["run"]
+            was_alive = self._view.is_device_alive(device)
+            is_new_run = self._is_new_run(device, run)
+            self._view.hello(device, run)
+            if self._view.is_device_alive(device):
+                if is_new_run:
+                    self._record_run(device, run)
+                if not was_alive or is_new_run:
+                    self._send_beat(peers=[device])
         elif topic.kind == wire.BEAT:
             wire.validate_beat(payload, device)
-            self._view.beat(device, payload["run"], payload["seq"], payload["agents"])
+            run = payload["run"]
+            was_alive = self._view.is_device_alive(device)
+            is_new_run = self._is_new_run(device, run)
+            self._view.beat(device, run, payload["seq"], payload["agents"])
+            if self._view.is_device_alive(device):
+                if is_new_run:
+                    self._record_run(device, run)
+                if not was_alive or is_new_run:
+                    self._send_beat(peers=[device])
         elif topic.kind == wire.LEAVE_DEVICE:
             wire.validate_device_leave(payload)
             self._view.device_leave(device, payload["run"], payload.get("seq"))
@@ -460,20 +402,32 @@ class Engine:
             wire.validate_agent_leave(payload)
             self._view.agent_leave(device, topic.agent, payload["run"], payload["seq"])
 
-    def _on_message(self, topic: wire.Topic, raw: bytes) -> None:
+    def _on_message_received(self, event: HttpMessageReceived) -> None:
+        topic = event.topic
         if topic.device != self._device:
+            event.future.set_result(None)
             return
         try:
-            message = wire.validate_message(wire.decode_payload(raw), topic.device, topic.agent)
+            wire.validate_message(wire.decode_payload(event.raw), topic.device, topic.agent)
         except wire.WireError as error:
             log.debug("ignoring message on %s: %s", topic.agent, error)
+            event.future.set_result(None)
             return
-        if message["kind"] in (wire.TEXT, wire.READ):
-            self._perform(self._receiver.handle(raw))
-        elif message["kind"] in (wire.DELIVERED, wire.UNDELIVERABLE):
-            self._perform(self._sender.on_answer(message))
-        else:
-            log.debug("skipping message %s of unknown kind", message["id"])
+        writes, answer = self._receiver.handle(event.raw)
+        self._perform(writes)
+        if answer is not None:
+            self._log_outcome(answer)
+        event.future.set_result(answer)
+
+    def _on_peer_refused(self, event: PeerRefused) -> None:
+        device = event.device
+        if not self._view.is_device_alive(device):
+            return
+        run = self._peer_runs.get(device)
+        if run is None:
+            return
+        self._view.device_leave(device, run, seq=None)
+        self._sync_mirror()
 
     def _sync_mirror(self) -> None:
         """Write the view's changes to the mirror files."""
@@ -508,21 +462,21 @@ class Engine:
             if isinstance(event, Join):
                 agent = event.record["agent_id"]
                 log.info("agent %s joined", agent)
-                self._publish_numbered(
-                    wire.build_topic(wire.JOIN, self._device, agent),
+                self._push_event_numbered(
+                    wire.build_path(wire.JOIN, self._device, agent),
                     lambda seq: wire.build_agent_event(self.run_id, seq, event.record),
                 )
             elif isinstance(event, State):
                 agent = event.record["agent_id"]
-                self._publish_numbered(
-                    wire.build_topic(wire.STATE, self._device, agent),
+                self._push_event_numbered(
+                    wire.build_path(wire.STATE, self._device, agent),
                     lambda seq: wire.build_agent_event(self.run_id, seq, event.record),
                 )
             elif isinstance(event, Leave):
                 log.info("agent %s left (%s)", event.agent_id, event.reason)
                 if event.announced:
-                    self._publish_numbered(
-                        wire.build_topic(wire.LEAVE_AGENT, self._device, event.agent_id),
+                    self._push_event_numbered(
+                        wire.build_path(wire.LEAVE_AGENT, self._device, event.agent_id),
                         lambda seq: wire.build_leave(self.run_id, seq),
                     )
                 (self._agents_dir / f"{event.agent_id}.json").unlink(missing_ok=True)
@@ -578,16 +532,13 @@ class Engine:
 
     def _perform(self, actions: list[Action]) -> None:
         for action in actions:
-            if isinstance(action, Publish):
-                if not self._ready:
-                    # A message's pending deadline reports `unknown`; an answer is lost like any QoS 1 drop.
-                    log.debug("not connected; not publishing to %s", action.topic)
+            if isinstance(action, SendHttp):
+                if not self._ready or self._transport is None:
+                    log.debug("not ready; not sending to %s%s", action.device, action.path)
                     continue
-                mid = self._conn.publish(action.topic, action.payload, 1)
-                if action.puback_for is not None:
-                    self._mids[mid] = action.puback_for
-                else:
-                    self._log_outcome(json.loads(action.payload))
+                self._transport.send_message(
+                    action.device, action.path, action.payload, message_id=action.message_id
+                )
             elif isinstance(action, WriteInbox):
                 self._mirror.write_inbox(action.agent, action.message)
                 if action.message["kind"] != wire.TEXT:

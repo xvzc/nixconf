@@ -46,10 +46,11 @@ function basename(path: string): string {
   return parts[parts.length - 1] ?? path
 }
 
-// `<project>-<first 6 of the session id>`, the same for a resumed session: the
-// name of an untitled agent, and the title a bare `/remote-control` gives it.
+// `<project>-<last 7 non-dash chars of the session id>`, the same for a resumed
+// session: the name of an untitled agent, and the title a bare `/remote-control` gives it.
 export function defaultName(cwd: string, sessionId: string): string {
-  return `${basename(cwd)}-${sessionId.slice(0, 6)}`
+  const suffix = sessionId.replace(/-/g, '').slice(-7)
+  return `${basename(cwd)}-${suffix}`
 }
 
 // The session's title, else the default name.

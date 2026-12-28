@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from .config import AGENT_HANG_S, DEVICE_TIMEOUT_S, is_device_name
+from .config import AGENT_HANG_S, DEVICE_TIMEOUT_S, ConfigError, is_device_name, load_config
 from .files import list_json, read_json
 
 # Often enough that a heartbeat's flash shows soon after it arrives (one every 2 s).
@@ -70,8 +70,17 @@ def short_path(path: str) -> str:
     return _HOME_RE.sub("~", path)
 
 
-def _tmux_label(data: object) -> str:
-    tmux = data.get("tmux") if isinstance(data, dict) else None
+def _tmux_label(record: dict) -> str:
+    client = record.get("client_type")
+    data = record.get("data")
+    if client == "pi":
+        mode = data.get("mode") if isinstance(data, dict) else None
+        return f"pi:{mode}" if isinstance(mode, str) and mode else "pi"
+    if client == "claude-code":
+        return "claude"
+    if not isinstance(data, dict):
+        return ""
+    tmux = data.get("tmux")
     if not isinstance(tmux, dict):
         return ""
     session, window = tmux.get("session"), tmux.get("window")
@@ -96,7 +105,7 @@ def _agent(record: object, now_ms: int, mtime: Optional[float]) -> Optional[Agen
         name=name if isinstance(name, str) and name else record["agent_id"],
         state=state,
         cwd=short_path(cwd) if isinstance(cwd, str) else "",
-        tmux=_tmux_label(record.get("data")),
+        tmux=_tmux_label(record),
         age_ms=max(0, now_ms - updated) if isinstance(updated, int) else None,
         hung=mtime is not None and now_ms / 1000 - mtime > AGENT_HANG_S,
     )
@@ -177,8 +186,8 @@ ICONS = {
 FRAME_MS = 120
 NAME_W = 24
 TMUX_W = 18
-# The widest line: icon, name, state, age and tmux columns. The popup is sized to it.
-WIDTH = 3 + NAME_W + 2 + 7 + 1 + 3 + 2 + TMUX_W
+# The widest line: icon, name, client/mode, state, and age columns separated by " · ".
+WIDTH = 3 + NAME_W + 3 + TMUX_W + 3 + 7 + 3 + 3
 
 
 def _fit(text: str, width: int) -> str:
@@ -236,6 +245,7 @@ def render(snapshot: Snapshot, width: int, frame: int = 0, lit: frozenset = froz
     agents = [a for d in snapshot.devices for a in d.agents]
     name_w = min(max([len(a.name) for a in agents] + [4]), NAME_W)
     tmux_w = min(max([len(a.tmux) for a in agents] + [0]), TMUX_W)
+    state_w = max((len("hung?" if a.hung else a.state) for a in agents), default=0)
 
     for device in snapshot.devices:
         lines.append([])
@@ -252,13 +262,21 @@ def render(snapshot: Snapshot, width: int, frame: int = 0, lit: frozenset = froz
             lines.append([("   no agents", "dim")])
         for agent in device.agents:
             style = "hung" if agent.hung else agent.state
-            lines.append([
+            state_text = "hung?" if agent.hung else agent.state
+            age = duration(agent.age_ms)
+            row: Line = [
                 (f" {icon(style, frame)} ", style),
                 (f"{_fit(agent.name, name_w):<{name_w}}", "name"),
-                (f"  {'hung?' if agent.hung else agent.state:<7}", style),
-                (f" {duration(agent.age_ms):>3}", "dim"),
-                (f"  {_fit(agent.tmux, tmux_w)}".rstrip(), "dim"),
-            ])
+            ]
+            if tmux_w > 0:
+                row.append((" · ", "dim"))
+                row.append((f"{_fit(agent.tmux, tmux_w):<{tmux_w}}", "dim"))
+            row.append((" · ", "dim"))
+            row.append((f"{state_text:<{state_w}}", style))
+            if age:
+                row.append((" · ", "dim"))
+                row.append((age, "dim"))
+            lines.append(row)
     return [_clip(line, width) for line in lines]
 
 
@@ -337,11 +355,13 @@ def _loop(screen, root: Path, device: str) -> None:
 
 
 def main() -> int:
-    device = os.environ.get("AGENT_MESH_DEVICE", "")
-    if not is_device_name(device):
-        print("agent-mesh-status: AGENT_MESH_DEVICE must be set to this device's name", file=sys.stderr)
+    try:
+        cfg = load_config(os.environ)
+    except ConfigError as error:
+        print(f"agent-mesh-status: {error}", file=sys.stderr)
         return 2
-    root = Path(os.environ.get("AGENT_MESH_DIR") or "~/.cache/agent-mesh").expanduser()
+    device = cfg.device
+    root = cfg.directory
     if sys.argv[1:] == ["--tmux"]:
         text = summary(load_snapshot(root, device, int(time.time() * 1000)))
         # Padded only when there is something to show, so an empty mesh leaves no gap.

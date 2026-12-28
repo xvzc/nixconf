@@ -1,7 +1,7 @@
 """Daemon entry point.
 
-Exit codes: 0 on a clean stop, when another daemon holds the lock, or when another daemon
-of this device takes the MQTT session over; 2 on a configuration error; anything else is a crash.
+Exit codes: 0 on a clean stop or when another daemon holds the lock; 2 on a configuration
+error; anything else is a crash.
 """
 
 import fcntl
@@ -15,7 +15,7 @@ from typing import Optional
 
 from agent_mesh.config import ConfigError, load_config
 from agent_mesh.engine import Engine
-from agent_mesh.mqtt import MqttConnection
+from agent_mesh.http import HttpTransport
 
 log = logging.getLogger("agent_mesh")
 
@@ -53,13 +53,8 @@ def main() -> int:
         log.info("another daemon holds %s; exiting", lock_path)
         return 0
 
-    connect = functools.partial(
-        MqttConnection,
-        client_id=f"agent-mesh-{config.device}",
-        host=config.broker,
-        port=config.port,
-    )
-    engine = Engine(config.device, config.directory, connect)
+    transport_factory = functools.partial(HttpTransport, config)
+    engine = Engine(config.device, config.directory, transport_factory)
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: engine.request_stop())
     log.info("starting: run %s", engine.run_id)

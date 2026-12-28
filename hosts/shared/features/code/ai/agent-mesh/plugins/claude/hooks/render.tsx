@@ -1,5 +1,5 @@
 import type { EngineInterface, On } from 'claude-code'
-import { readJson, resolveRoot } from './files'
+import { loadClientConfig, readJson } from './files'
 import { MAX_NAME_LENGTH, parseAddress, stripControl } from './messaging'
 
 // A compact row for each agent-mesh tool call and result in the transcript. Display
@@ -56,7 +56,7 @@ function summarizeAgents(result: Record<string, unknown>): string | undefined {
 async function describeTarget($: EngineInterface, to: string): Promise<string> {
   const address = parseAddress(to)
   if (address === undefined) return shortAddress(to)
-  const root = resolveRoot((await $.env.get('AGENT_MESH_DIR')) ?? '', (await $.env.get('HOME')) ?? '')
+  const { root } = await loadClientConfig($)
   const record = asRecord(await readJson($, `${root}/agents/${address.device}/${address.agentId}.json`))
   const name = typeof record?.name === 'string' ? stripControl(record.name).slice(0, MAX_NAME_LENGTH) : ''
   return name !== '' ? `${address.device}/${name}` : shortAddress(to)

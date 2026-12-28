@@ -99,21 +99,26 @@ def test_build_topic_rejects_bad_parts():
         wire.build_topic("nope", "x")
 
 
-def test_subscription_filters():
-    assert wire.subscription_filters("nixos-desktop-01") == [
-        f"{ROOT}/{s}"
-        for s in (
-            "hello/+",
-            "beat/+",
-            "leave/+",
-            "join/+/+",
-            "state/+/+",
-            "leave/+/+",
-            "msg/nixos-desktop-01/+",
-        )
-    ]
+@pytest.mark.parametrize("topic, parts", TOPIC_TABLE)
+def test_path_build_and_parse_roundtrip(topic, parts):
+    path = f"/{topic}"
+    assert wire.build_path(*parts) == path
+    assert wire.parse_path(path) == parts
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"{ROOT}/hello/x",
+        "/",
+        f"/{ROOT}/hello/x?foo=1",
+        f"/{ROOT}/bogus/x",
+        f"/{ROOT}/msg/x/not-a-ulid",
+    ],
+)
+def test_parse_path_rejects(path):
     with pytest.raises(WireError):
-        wire.subscription_filters("A/#")
+        wire.parse_path(path)
 
 
 def test_addresses():

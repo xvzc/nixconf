@@ -1,17 +1,26 @@
+import concurrent.futures
 import fcntl
 import json
 import logging
 import os
 import time
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import pytest
 
 from agent_mesh import main as main_module
 from agent_mesh.config import POLL_S, ROOT
+from agent_mesh.delivery import FAIL_AFTER_SEND, FAIL_CONNECT, FAIL_HTTP_STATUS
 from agent_mesh.engine import Engine
 from agent_mesh.files import atomic_write, list_json, read_json
-from agent_mesh.mqtt import Connected, Disconnected, Published, Received, Subscribed
+from agent_mesh.http import (
+    HttpMessageReceived,
+    HttpMsgAnswer,
+    HttpMsgFailure,
+    HttpStateReceived,
+    LeaveDone,
+    PeerRefused,
+)
 from agent_mesh.proc import ProcessStatus
 from agent_mesh.ulid import encode
 from agent_mesh.wire import (
@@ -21,7 +30,7 @@ from agent_mesh.wire import (
     build_leave,
     build_message,
     encode_payload,
-    subscription_filters,
+    parse_path,
 )
 
 SELF = "dev-a"
@@ -30,40 +39,45 @@ A = encode(1)  # local agent
 L = encode(2)  # another local agent
 B = encode(3)  # agent of the other device
 RUN_B = encode(900)
-OK = (1,) * 7
+RUN_B2 = encode(901)
 
 
-def topic(suffix):
-    return f"{ROOT}/{suffix}"
+def url_path(suffix):
+    return f"/{ROOT}/{suffix}"
 
 
-class Pub(NamedTuple):
-    topic: str
+class Push(NamedTuple):
+    kind: str  # "hello", "beat", "event", "leave", "msg"
+    path: str
     payload: dict
-    qos: int
-    mid: int
+    peers: Optional[tuple[str, ...]] = None
+    message_id: Optional[str] = None
 
 
-class FakeConnection:
-    def __init__(self, sink, will_topic, will_payload):
-        self.will_topic = will_topic
-        self.will = json.loads(will_payload)
-        self.subscribed = None
-        self.published: list[Pub] = []
-        self.disconnected = False
+class FakeTransport:
+    def __init__(self, sink):
+        self.sink = sink
+        self.started = False
         self.closed = False
-        self._mid = 0
+        self.pushes: list[Push] = []
 
-    def subscribe(self, filters):
-        self.subscribed = list(filters)
+    def start(self):
+        self.started = True
 
-    def publish(self, topic, payload, qos):
-        self._mid += 1
-        self.published.append(Pub(topic, json.loads(payload), qos, self._mid))
-        return self._mid
+    def push_hello(self, path, payload, peers=None):
+        self.pushes.append(Push("hello", path, json.loads(payload), tuple(peers) if peers is not None else None))
 
-    def disconnect(self):
-        self.disconnected = True
+    def push_beat(self, path, payload, peers=None):
+        self.pushes.append(Push("beat", path, json.loads(payload), tuple(peers) if peers is not None else None))
+
+    def push_event(self, path, payload):
+        self.pushes.append(Push("event", path, json.loads(payload)))
+
+    def push_leave(self, path, payload, peers):
+        self.pushes.append(Push("leave", path, json.loads(payload), tuple(peers)))
+
+    def send_message(self, device, path, payload, message_id=None):
+        self.pushes.append(Push("msg", path, json.loads(payload), (device,), message_id))
 
     def close(self):
         self.closed = True
@@ -87,15 +101,13 @@ def make_record(agent_id=A, device=SELF, **overrides):
 
 
 class World:
-    """An engine on a temp directory with a fake connection, a fake clock and a fake process check."""
+    """An engine on a temp directory with a fake transport, a fake clock and a fake process check."""
 
     def __init__(self, directory):
         self.dir = directory
         self.mono = 1000.0
-        # Near the real time, so the mirror's 24 h inbox expiry sees real file times as fresh.
-        # Whole seconds, so wall-clock milliseconds compare exactly.
         self.wall0 = float(int(time.time()))
-        self.connections: list[FakeConnection] = []
+        self.transport: Optional[FakeTransport] = None
         self.gone = set()
         self.suspect = set()
         self.checks = 0
@@ -103,7 +115,7 @@ class World:
         self.engine = Engine(
             SELF,
             directory,
-            self.connect,
+            self._make_transport,
             clock=lambda: self.mono,
             wall_clock=self.wall,
             process_checker=self.check,
@@ -113,26 +125,19 @@ class World:
     def wall(self):
         return self.wall0 + (self.mono - 1000.0)
 
-    def connect(self, sink, will_topic, will_payload):
-        connection = FakeConnection(sink, will_topic, will_payload)
-        self.connections.append(connection)
-        return connection
+    def _make_transport(self, sink):
+        self.transport = FakeTransport(sink)
+        return self.transport
 
     def check(self, pid, started_at_ms, identity):
         self.checks += 1
         return ProcessStatus(pid in self.gone, 1.0, pid in self.suspect)
-
-    @property
-    def conn(self):
-        return self.connections[-1]
 
     def handle(self, event):
         self.engine.handle(event)
 
     def ready(self):
         self.engine.start()
-        self.handle(Connected(self.conn, 0))
-        self.handle(Subscribed(self.conn, OK))
 
     def advance(self, seconds):
         """Move the clock in poll-sized steps, running the due timers after each, like the loop does."""
@@ -140,15 +145,22 @@ class World:
             self.mono += POLL_S
             self.engine.run_due()
 
-    def receive(self, suffix, payload):
-        raw = payload if isinstance(payload, bytes) else encode_payload(payload)
-        self.handle(Received(self.conn, topic(suffix), raw))
+    def receive_state(self, suffix, payload):
+        topic = parse_path(url_path(suffix))
+        self.handle(HttpStateReceived(topic, payload))
 
-    def published(self, suffix=None):
-        return [p for p in self.conn.published if suffix is None or p.topic == topic(suffix)]
+    def receive_msg(self, suffix, payload):
+        topic = parse_path(url_path(suffix))
+        raw = payload if isinstance(payload, bytes) else encode_payload(payload)
+        future = concurrent.futures.Future()
+        self.handle(HttpMessageReceived(topic, raw, future))
+        return future.result(timeout=1.0)
+
+    def pushed(self, suffix=None):
+        return [p for p in self.transport.pushes if suffix is None or p.path == url_path(suffix)]
 
     def seqs(self):
-        return [p.payload["seq"] for p in self.conn.published if "seq" in p.payload]
+        return [p.payload["seq"] for p in self.transport.pushes if "seq" in p.payload]
 
     def _next_mtime(self, path):
         self._mtime_ns += 1_000_000
@@ -175,10 +187,10 @@ class World:
     def inbox(self, agent):
         return [read_json(path) for path in list_json(self.dir / "inbox" / agent)]
 
-    def remote_device_alive(self, agents=()):
+    def remote_device_alive(self, agents=(), run=RUN_B):
         """dev-b says hello and beats with `agents`."""
-        self.receive(f"hello/{OTHER}", build_hello(RUN_B))
-        self.receive(f"beat/{OTHER}", build_beat(OTHER, RUN_B, 1, list(agents)))
+        self.receive_state(f"hello/{OTHER}", build_hello(run))
+        self.receive_state(f"beat/{OTHER}", build_beat(OTHER, run, 1, list(agents)))
 
 
 @pytest.fixture
@@ -190,101 +202,73 @@ def text(number, sender=f"{SELF}/{A}", target=f"{OTHER}/{B}"):
     return build_message(encode(500 + number), sender, target, 1, "text", "hi")
 
 
-# Connection order.
+# Startup and beats.
 
 
-def test_nothing_is_published_before_ready_then_hello_then_beat(world):
-    world.engine.start()
-    conn = world.conn
-    assert conn.will_topic == topic(f"leave/{SELF}")
-    assert conn.will == {"v": 1, "run": world.engine.run_id}
-
-    world.write_agent(make_record())
-    world.advance(5)
-    assert conn.subscribed is None and conn.published == []
-
-    world.handle(Connected(conn, 0))
-    assert conn.subscribed == subscription_filters(SELF)
-    assert conn.published == []
-
-    world.handle(Subscribed(conn, OK))
-    assert [(p.topic, p.qos) for p in conn.published] == [
-        (topic(f"hello/{SELF}"), 1),
-        (topic(f"beat/{SELF}"), 0),
+def test_startup_marks_connected_and_pushes_hello_and_beat(world):
+    world.ready()
+    assert world.transport.started
+    assert read_json(world.dir / "daemon.json")["connected"] is True
+    assert [(p.kind, p.path) for p in world.transport.pushes] == [
+        ("hello", url_path(f"hello/{SELF}")),
+        ("beat", url_path(f"beat/{SELF}")),
     ]
-    assert conn.published[0].payload == {"v": 1, "run": world.engine.run_id}
-    assert conn.published[1].payload == build_beat(SELF, world.engine.run_id, 1, [make_record()])
+    assert world.transport.pushes[0].payload == {"v": 1, "run": world.engine.run_id}
+    assert world.transport.pushes[1].payload == build_beat(SELF, world.engine.run_id, 1, [])
 
 
 def test_beats_every_2_s(world):
     world.ready()
     world.advance(6)
-    assert [p.payload["seq"] for p in world.published(f"beat/{SELF}")] == [1, 2, 3, 4]
+    assert [p.payload["seq"] for p in world.pushed(f"beat/{SELF}")] == [1, 2, 3, 4]
 
 
-def test_hello_from_another_device_sends_a_beat_at_once(world):
+def test_inbound_hello_or_beat_transition_pushes_beat_back_to_peer(world):
     world.ready()
-    world.advance(0.5)
-    world.receive(f"hello/{SELF}", build_hello(encode(5)))
-    assert len(world.published(f"beat/{SELF}")) == 1
+    # Own hello ignored
+    world.receive_state(f"hello/{SELF}", build_hello(encode(5)))
+    assert len(world.pushed(f"beat/{SELF}")) == 1
 
-    world.receive(f"hello/{OTHER}", build_hello(RUN_B))
-    beats = world.published(f"beat/{SELF}")
-    assert [p.payload["seq"] for p in beats] == [1, 2]
-    # The beat timer restarts from the early beat.
-    world.advance(1.75)
-    assert len(world.published(f"beat/{SELF}")) == 2
-    world.advance(0.25)
-    assert len(world.published(f"beat/{SELF}")) == 3
+    # Peer comes alive via hello -> immediate beat back to peer
+    world.receive_state(f"hello/{OTHER}", build_hello(RUN_B))
+    beats = world.pushed(f"beat/{SELF}")
+    assert len(beats) == 2
+    assert beats[1].peers == (OTHER,)
 
+    # Subsequent beat on same run while already alive -> no extra beat
+    world.receive_state(f"beat/{OTHER}", build_beat(OTHER, RUN_B, 1, []))
+    assert len(world.pushed(f"beat/{SELF}")) == 2
 
-def test_refused_subscription_reconnects(world):
-    world.engine.start()
-    first = world.conn
-    world.handle(Connected(first, 0))
-    world.handle(Subscribed(first, (1,) * 6 + (0x87,)))
-    assert first.disconnected and first.closed and first.published == []
-    world.advance(1)
-    assert len(world.connections) == 2
+    # Peer restarts with new run via beat -> immediate beat back to peer
+    world.receive_state(f"beat/{OTHER}", build_beat(OTHER, RUN_B2, 1, []))
+    beats = world.pushed(f"beat/{SELF}")
+    assert len(beats) == 3
+    assert beats[2].peers == (OTHER,)
 
 
-def test_missing_suback_reconnects_after_10_s(world):
-    world.engine.start()
-    first = world.conn
-    world.handle(Connected(first, 0))
-    world.advance(9.75)
-    assert len(world.connections) == 1
-    world.advance(0.25)
-    assert first.disconnected and first.closed
-    world.advance(1)
-    assert len(world.connections) == 2
-
-
-def test_suback_in_time_cancels_the_timeout(world):
+def test_peer_refused_marks_alive_peer_offline_and_revival_pushes_beat(world):
     world.ready()
-    world.advance(30)
-    assert len(world.connections) == 1
+    world.remote_device_alive([make_record(B, OTHER)])
+    assert read_json(world.dir / "devices" / f"{OTHER}.json")["alive"] is True
+    beats_before = len(world.pushed(f"beat/{SELF}"))
 
+    world.handle(PeerRefused(OTHER))
+    assert read_json(world.dir / "devices" / f"{OTHER}.json")["alive"] is False
+    assert not (world.dir / "agents" / OTHER).exists()
 
-def test_connect_failures_back_off(world):
-    world.engine.start()
-    world.handle(Disconnected(world.conn, None, False))
-    world.advance(0.75)
-    assert len(world.connections) == 1
-    world.advance(0.25)
-    assert len(world.connections) == 2
-    world.handle(Disconnected(world.conn, None, False))
-    world.advance(1.75)
-    assert len(world.connections) == 2
-    world.advance(0.25)
-    assert len(world.connections) == 3
+    # Peer recovers with a newer beat on the same run -> transitions not alive -> alive -> beat back
+    world.receive_state(f"beat/{OTHER}", build_beat(OTHER, RUN_B, 2, []))
+    assert read_json(world.dir / "devices" / f"{OTHER}.json")["alive"] is True
+    assert len(world.pushed(f"beat/{SELF}")) == beats_before + 1
+    assert world.pushed(f"beat/{SELF}")[-1].peers == (OTHER,)
 
 
 # seq and local agents.
 
 
-def test_seq_is_shared_and_increasing_across_topics(world):
+def test_seq_is_shared_and_increasing_across_paths(world):
     world.ready()
+    world.remote_device_alive()
     world.write_agent(make_record())
     world.advance(2)
     world.write_agent(make_record(state="busy"))
@@ -294,41 +278,38 @@ def test_seq_is_shared_and_increasing_across_topics(world):
     world.engine.request_stop()
     world.engine.step(0)
 
-    kinds = [p.topic.removeprefix(ROOT + "/").split("/")[0] for p in world.conn.published]
-    assert kinds == ["hello", "beat", "join", "beat", "state", "leave", "leave"]
-    assert world.seqs() == [1, 2, 3, 4, 5, 6]
+    seqs = world.seqs()
+    assert seqs == list(range(1, len(seqs) + 1))
+    assert world.transport.pushes[-1].kind == "leave"
+    assert world.transport.pushes[-1].peers == (OTHER,)
 
 
 def test_local_join_state_leave_with_announce_semantics(world):
-    world.engine.start()
+    world.ready()
     world.write_agent(make_record())
     world.advance(0.25)
-    assert world.conn.published == []  # not ready: the next beat carries the agent
-
-    world.handle(Connected(world.conn, 0))
-    world.handle(Subscribed(world.conn, OK))
-    assert world.published(f"beat/{SELF}")[0].payload["agents"] == [make_record()]
+    [join] = world.pushed(f"join/{SELF}/{A}")
+    assert join.payload == build_agent_event(world.engine.run_id, 2, make_record())
 
     busy = make_record(state="busy", updated_at=3000)
     world.write_agent(busy)
     world.advance(0.25)
-    [state] = world.published(f"state/{SELF}/{A}")
-    assert state.payload == build_agent_event(world.engine.run_id, 2, busy)
-    assert state.qos == 1
+    [state] = world.pushed(f"state/{SELF}/{A}")
+    assert state.payload == build_agent_event(world.engine.run_id, 3, busy)
 
     # Ended at first sight: never announced, so no leave, but its files go.
     world.write_agent(make_record(L, state="ended"))
     (world.dir / "inbox" / L).mkdir(parents=True)
     world.advance(0.25)
-    assert world.published(f"leave/{SELF}/{L}") == []
+    assert world.pushed(f"leave/{SELF}/{L}") == []
     assert not world.agent_path(L).exists()
     assert not (world.dir / "inbox" / L).exists()
 
     atomic_write(world.dir / "inbox" / A / f"{encode(7000)}.json", "{}")
     world.write_agent(make_record(state="ended"))
     world.advance(0.25)
-    [leave] = world.published(f"leave/{SELF}/{A}")
-    assert leave.payload == build_leave(world.engine.run_id, 3)
+    [leave] = world.pushed(f"leave/{SELF}/{A}")
+    assert leave.payload == build_leave(world.engine.run_id, 4)
     assert not world.agent_path(A).exists()
     assert not (world.dir / "inbox" / A).exists()
 
@@ -339,8 +320,7 @@ def test_crashed_agent_leaves_within_2_s_and_process_checks_are_throttled(world)
     world.advance(0.25)
     world.gone.add(4242)
     world.advance(2)
-    assert len(world.published(f"leave/{SELF}/{A}")) == 1
-    # Polled 9 times in 2.25 s, but checked once at first sight and once 2 s later.
+    assert len(world.pushed(f"leave/{SELF}/{A}")) == 1
     assert world.checks == 2
 
 
@@ -351,16 +331,16 @@ def test_hung_agent_keeps_its_inbox_through_cleanup(world):
     (world.dir / "inbox" / orphan).mkdir(parents=True)
     world.ready()
     world.advance(16)
-    assert world.published(f"beat/{SELF}")[-1].payload["agents"] == []  # hung
+    assert world.pushed(f"beat/{SELF}")[-1].payload["agents"] == []  # hung
 
     world.advance(70)
     assert (world.dir / "inbox" / A / f"{encode(7000)}.json").exists()
     assert not (world.dir / "inbox" / orphan).exists()
-    assert world.published(f"leave/{SELF}/{A}") == []
+    assert world.pushed(f"leave/{SELF}/{A}") == []
 
     world.touch_agent(A)
     world.advance(0.25)
-    assert len(world.published(f"join/{SELF}/{A}")) == 2
+    assert len(world.pushed(f"join/{SELF}/{A}")) == 2
 
 
 # The remote view and the mirror.
@@ -380,27 +360,24 @@ def test_view_diff_reaches_the_mirror(world):
     }
 
     busy = make_record(B, OTHER, state="busy")
-    world.receive(f"state/{OTHER}/{B}", build_agent_event(RUN_B, 2, busy))
+    world.receive_state(f"state/{OTHER}/{B}", build_agent_event(RUN_B, 2, busy))
     assert read_json(agent_file) == busy
 
-    world.receive(f"leave/{OTHER}/{B}", build_leave(RUN_B, 3))
+    world.receive_state(f"leave/{OTHER}/{B}", build_leave(RUN_B, 3))
     assert not agent_file.exists()
 
     world.advance(1)
-    world.receive(f"beat/{OTHER}", build_beat(OTHER, RUN_B, 4, []))
+    world.receive_state(f"beat/{OTHER}", build_beat(OTHER, RUN_B, 4, []))
     assert read_json(device_file)["last_beat_at"] == int(world.wall() * 1000)
 
-    world.receive(f"leave/{OTHER}", build_leave(RUN_B, 5))
+    world.receive_state(f"leave/{OTHER}", build_leave(RUN_B, 5))
     assert read_json(device_file)["alive"] is False
 
 
-def test_messages_about_own_device_and_invalid_payloads_are_ignored(world):
+def test_messages_about_own_device_are_ignored(world):
     world.ready()
-    world.receive(f"beat/{SELF}", build_beat(SELF, encode(5), 1, []))
-    world.receive(f"beat/{OTHER}", b"not json")
-    world.receive("something/else", b"{}")
+    world.receive_state(f"beat/{SELF}", build_beat(SELF, encode(5), 1, []))
     assert not (world.dir / "devices" / f"{SELF}.json").exists()
-    assert not (world.dir / "devices" / f"{OTHER}.json").exists()
 
 
 def test_remote_device_times_out_on_the_tick(world):
@@ -414,185 +391,139 @@ def test_remote_device_times_out_on_the_tick(world):
 # Messages.
 
 
-def test_outbox_message_to_remote_is_published_and_its_outcome_lands_in_the_inbox(world):
+def test_outbox_message_to_remote_is_sent_and_its_outcome_lands_in_inbox(world):
     world.ready()
     world.remote_device_alive([make_record(B, OTHER)])
     message = text(1)
     outbox_file = world.write_outbox(message)
     world.advance(0.25)
-    [sent] = world.published(f"msg/{OTHER}/{B}")
-    assert sent.payload == message and sent.qos == 1
+    [sent] = world.pushed(f"msg/{OTHER}/{B}")
+    assert sent.payload == message and sent.message_id == message["id"]
     assert not outbox_file.exists()
 
-    world.handle(Published(world.conn, sent.mid, 0))
     answer = build_message(encode(600), f"{OTHER}/{B}", f"{SELF}/{A}", 2, "delivered", {}, message["id"])
-    world.receive(f"msg/{SELF}/{A}", answer)
+    world.handle(HttpMsgAnswer(message["id"], encode_payload(answer)))
     assert world.inbox(A) == [answer]
 
 
-def test_puback_no_matching_subscribers_is_device_offline(world):
+def test_http_failures_map_to_undeliverable_outcomes(world):
     world.ready()
     world.remote_device_alive([make_record(B, OTHER)])
-    message = text(1)
-    world.write_outbox(message)
-    world.advance(0.25)
-    [sent] = world.published(f"msg/{OTHER}/{B}")
-    world.handle(Published(world.conn, sent.mid, 0x10))
-    [outcome] = world.inbox(A)
-    assert outcome["kind"] == "undeliverable" and outcome["reply_to"] == message["id"]
-    assert outcome["body"]["reason"] == "device-offline"
+
+    for num, failure, expected_reason in [
+        (1, HttpMsgFailure(encode(501), FAIL_CONNECT), "device-offline"),
+        (2, HttpMsgFailure(encode(502), FAIL_HTTP_STATUS, status=413), "too-large"),
+        (3, HttpMsgFailure(encode(503), FAIL_HTTP_STATUS, status=500), "rejected"),
+        (4, HttpMsgFailure(encode(504), FAIL_AFTER_SEND), "unknown"),
+    ]:
+        msg = text(num)
+        world.write_outbox(msg)
+        world.advance(0.25)
+        world.handle(failure)
+    outcomes = world.inbox(A)
+    assert [o["body"]["reason"] for o in outcomes] == [
+        "device-offline",
+        "too-large",
+        "rejected",
+        "unknown",
+    ]
 
 
-def test_incoming_text_is_delivered_and_answered(world):
+def test_incoming_text_is_delivered_and_answered_synchronously(world):
     world.ready()
     world.write_agent(make_record())
     world.advance(0.25)
     message = text(1, sender=f"{OTHER}/{B}", target=f"{SELF}/{A}")
-    world.receive(f"msg/{SELF}/{A}", message)
+    answer = world.receive_msg(f"msg/{SELF}/{A}", message)
     assert world.inbox(A) == [message]
-    [answer] = world.published(f"msg/{OTHER}/{B}")
-    assert answer.payload["kind"] == "delivered"
-    assert answer.payload["reply_to"] == message["id"]
-    assert answer.payload["from"] == f"{SELF}/{A}" and answer.payload["to"] == f"{OTHER}/{B}"
+    assert answer["kind"] == "delivered"
+    assert answer["reply_to"] == message["id"]
+    assert answer["from"] == f"{SELF}/{A}" and answer["to"] == f"{OTHER}/{B}"
 
 
-def test_incoming_read_is_written_to_the_inbox_and_not_answered(world):
+def test_incoming_read_is_written_to_inbox_and_returns_none(world):
     world.ready()
     world.write_agent(make_record())
     world.advance(0.25)
     receipt = build_message(encode(700), f"{OTHER}/{B}", f"{SELF}/{A}", 2, "read", {}, encode(1))
-    world.receive(f"msg/{SELF}/{A}", receipt)
+    answer = world.receive_msg(f"msg/{SELF}/{A}", receipt)
+    assert answer is None
     assert world.inbox(A) == [receipt]
-    assert world.published(f"msg/{OTHER}/{B}") == []
 
 
-def test_outbox_read_to_remote_is_published_without_tracking(world):
+def test_outbox_read_to_remote_is_sent_without_tracking(world):
     world.ready()
     world.remote_device_alive([make_record(B, OTHER)])
     receipt = build_message(encode(700), f"{SELF}/{A}", f"{OTHER}/{B}", 2, "read", {}, encode(1))
     outbox_file = world.write_outbox(receipt)
     world.advance(0.25)
-    [sent] = world.published(f"msg/{OTHER}/{B}")
-    assert sent.payload == receipt and sent.qos == 1
+    [sent] = world.pushed(f"msg/{OTHER}/{B}")
+    assert sent.payload == receipt and sent.message_id is None
     assert not outbox_file.exists()
-    world.advance(20)
-    assert world.inbox(A) == []
 
 
-def test_message_whose_to_does_not_match_the_topic_is_dropped(world):
+def test_message_whose_to_does_not_match_path_returns_none(world):
     world.ready()
     world.write_agent(make_record())
     world.write_agent(make_record(L))
     world.advance(0.25)
     message = text(1, sender=f"{OTHER}/{B}", target=f"{SELF}/{L}")
-    world.receive(f"msg/{SELF}/{A}", message)
+    assert world.receive_msg(f"msg/{SELF}/{A}", message) is None
     assert world.inbox(A) == [] and world.inbox(L) == []
-    assert world.published(f"msg/{OTHER}/{B}") == []
-
-
-# Disconnects.
-
-
-def test_disconnect_drops_remotes_and_pending_messages_fail_at_their_deadline(world):
-    world.ready()
-    world.remote_device_alive([make_record(B, OTHER)])
-    first = world.conn
-    message = text(1)
-    world.write_outbox(message)
-    world.advance(0.25)
-    [sent] = world.published(f"msg/{OTHER}/{B}")
-
-    world.handle(Disconnected(first, 0x80, False))
-    assert first.closed and not first.disconnected
-    assert read_json(world.dir / "devices" / f"{OTHER}.json")["alive"] is False
-    assert not (world.dir / "agents" / OTHER).exists()
-    assert read_json(world.dir / "daemon.json")["connected"] is False
-
-    # A late PUBACK of the old connection is stale.
-    world.handle(Published(first, sent.mid, 0))
-    world.advance(1)
-    second = world.conn
-    assert second is not first and second.published == []
-
-    world.advance(3.75)
-    assert world.inbox(A) == []
-    world.advance(0.25)
-    [outcome] = world.inbox(A)
-    assert outcome["body"]["reason"] == "unknown"
-    assert outcome["reply_to"] == message["id"]
-
-
-def test_new_connection_repeats_hello_and_beat_with_the_same_run(world):
-    world.ready()
-    run = world.engine.run_id
-    world.handle(Disconnected(world.conn, 0x80, False))
-    world.advance(1)
-    world.handle(Connected(world.conn, 0))
-    world.handle(Subscribed(world.conn, OK))
-    assert [p.payload.get("run") for p in world.conn.published] == [run, run]
-    assert world.seqs() == [2]
-
-
-def test_session_taken_over_exits_0_without_reconnecting(world):
-    world.ready()
-    world.handle(Disconnected(world.conn, 0x8E, True))
-    assert world.engine.exit_code == 0
-    assert world.conn.closed
-    world.advance(10)
-    assert len(world.connections) == 1
 
 
 # Stop.
 
 
-def test_stop_sends_a_clean_leave_with_seq_then_disconnects(world):
+def test_stop_sends_clean_leave_to_alive_peers_then_closes(world):
     world.ready()
+    world.remote_device_alive()
     world.engine.request_stop()
     world.engine.step(0)
-    [leave] = world.published(f"leave/{SELF}")
-    assert leave.payload == build_leave(world.engine.run_id, 2) and leave.qos == 1
-    assert not world.conn.disconnected
+    [leave] = world.pushed(f"leave/{SELF}")
+    assert leave.payload == build_leave(world.engine.run_id, 3)
+    assert leave.peers == (OTHER,)
+    assert not world.transport.closed
 
-    world.receive(f"hello/{OTHER}", build_hello(RUN_B))
-    assert len(world.published(f"beat/{SELF}")) == 1  # no beat after the leave
-    world.handle(Published(world.conn, leave.mid, 0))
-    assert world.conn.disconnected and world.conn.closed
+    beats_before = len(world.pushed(f"beat/{SELF}"))
+    world.receive_state(f"hello/{OTHER}", build_hello(RUN_B2))
+    assert len(world.pushed(f"beat/{SELF}")) == beats_before  # no beat after leave
+
+    world.handle(LeaveDone())
+    assert world.transport.closed
     assert world.engine.exit_code == 0
 
 
-def test_stop_disconnects_after_2_s_without_a_puback(world):
+def test_stop_closes_after_2_s_without_leave_done(world):
     world.ready()
+    world.remote_device_alive()
     world.engine.request_stop()
     world.engine.step(0)
     world.advance(1.75)
     assert world.engine.exit_code is None
     world.advance(0.25)
-    assert world.conn.disconnected and world.engine.exit_code == 0
+    assert world.transport.closed and world.engine.exit_code == 0
 
 
-def test_stop_before_ready_exits_at_once(world):
+def test_stop_with_no_alive_peers_exits_at_once(world):
     world.engine.request_stop()
     assert world.engine.run() == 0
-    assert world.conn.published == []
-    assert world.conn.disconnected and world.conn.closed
+    assert world.pushed(f"leave/{SELF}") == []
+    assert world.transport.closed
 
 
 # daemon.json, timers and the lock.
 
 
 def test_daemon_json_is_refreshed_every_2_s(world):
-    world.engine.start()
+    world.ready()
     first = read_json(world.dir / "daemon.json")
     assert first == {
         "pid": 4321,
         "run": world.engine.run_id,
-        "connected": False,
+        "connected": True,
         "updated_at": int(world.wall() * 1000),
     }
-    world.handle(Connected(world.conn, 0))
-    world.handle(Subscribed(world.conn, OK))
-    assert read_json(world.dir / "daemon.json")["connected"] is True
-
     world.advance(1.75)
     assert read_json(world.dir / "daemon.json")["updated_at"] == first["updated_at"]
     world.advance(0.25)
@@ -616,15 +547,14 @@ def test_late_timer_logs_a_warning(world, caplog):
 
 
 def test_lock_held_by_another_process_exits_0(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENT_MESH_DEVICE", SELF)
-    monkeypatch.setenv("AGENT_MESH_BROKER", "broker.invalid")
-    monkeypatch.setenv("AGENT_MESH_DIR", str(tmp_path))
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"device": SELF, "dir": str(tmp_path)}), encoding="utf-8")
+    monkeypatch.setenv("AGENT_MESH_CONFIG", str(cfg_path))
 
     def no_engine(*args, **kwargs):
         raise AssertionError("the engine must not start")
 
     monkeypatch.setattr(main_module, "Engine", no_engine)
-    # flock locks belong to an open file, so a second open of the same file conflicts.
     with open(tmp_path / "daemon.lock", "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert main_module.main() == 0
@@ -650,9 +580,9 @@ def test_a_failing_event_is_dropped_and_the_engine_goes_on(world, caplog):
 
     world.engine._view.beat = explode
     world.remote_device_alive()
-    assert "failed to handle Received" in caplog.text
+    assert "failed to handle HttpStateReceived" in caplog.text
     assert world.engine.exit_code is None
-    world.receive(f"hello/{OTHER}", build_hello(RUN_B))
+    world.receive_state(f"hello/{OTHER}", build_hello(RUN_B))
 
 
 def test_stop_still_exits_after_a_failed_event(world):
@@ -661,7 +591,7 @@ def test_stop_still_exits_after_a_failed_event(world):
     world.remote_device_alive()
     world.engine.request_stop()
     world.engine.step(0)
-    world.handle(Published(world.conn, world.conn.published[-1].mid, 0))
+    world.handle(LeaveDone())
     assert world.engine.exit_code == 0
 
 
@@ -672,20 +602,11 @@ def test_a_failing_timer_is_logged_and_the_others_still_run(world, caplog):
         raise OSError("disk")
 
     world.engine._local.scan = explode
-    beats = len(world.published(f"beat/{SELF}"))
+    beats = len(world.pushed(f"beat/{SELF}"))
     world.advance(2)
     assert "timer poll failed" in caplog.text
     assert world.engine.exit_code is None
-    assert len(world.published(f"beat/{SELF}")) == beats + 1
-
-
-@pytest.mark.parametrize("raw", [b"[" * 100_000, b"[" * 1_000_000 + b"]" * 1_000_000, b"[]", b"7"])
-def test_malformed_payloads_leave_the_engine_running(world, raw):
-    world.ready()
-    world.receive(f"beat/{OTHER}", raw)
-    world.receive(f"msg/{SELF}/{A}", raw)
-    world.advance(0.25)
-    assert world.engine.exit_code is None
+    assert len(world.pushed(f"beat/{SELF}")) == beats + 1
 
 
 @pytest.mark.parametrize("content", ["[]", '"x"', "7"])
@@ -718,9 +639,9 @@ def test_a_suspect_pid_is_gone_only_after_two_consecutive_checks(world):
     world.advance(0.25)
     world.suspect.add(4242)
     world.advance(2)
-    assert world.published(f"leave/{SELF}/{A}") == []
+    assert world.pushed(f"leave/{SELF}/{A}") == []
     world.advance(2)
-    assert len(world.published(f"leave/{SELF}/{A}")) == 1
+    assert len(world.pushed(f"leave/{SELF}/{A}")) == 1
 
 
 def test_a_suspect_pid_that_recovers_stays(world):
@@ -735,4 +656,4 @@ def test_a_suspect_pid_that_recovers_stays(world):
     world.advance(2)
     world.touch_agent(A)
     world.advance(0.25)
-    assert world.published(f"leave/{SELF}/{A}") == []
+    assert world.pushed(f"leave/{SELF}/{A}") == []
