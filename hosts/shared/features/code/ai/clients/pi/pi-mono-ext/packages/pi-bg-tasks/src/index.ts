@@ -1,10 +1,11 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type BgJobSnapshot, BgTaskManager, formatDuration } from "./manager.ts";
 import { BgOverlayComponent } from "./overlay.ts";
 
-const WIDGET_ID = "pi-bg-tasks";
+const BG_TASKS_STATE_EVENT = "pi-bg-tasks:state";
+const BG_TASKS_QUERY_EVENT = "pi-bg-tasks:query";
+const BG_TASKS_OPEN_EVENT = "pi-bg-tasks:open";
 
 function formatJobSummaryLine(job: BgJobSnapshot): string {
 	const elapsed = formatDuration((job.endedAt ?? Date.now()) - job.startedAt);
@@ -21,43 +22,71 @@ function formatJobSummaryLine(job: BgJobSnapshot): string {
 
 export default function (pi: ExtensionAPI) {
 	let currentCtx: ExtensionContext | null = null;
-	let widgetTimer: ReturnType<typeof setInterval> | null = null;
 	let shuttingDown = false;
+	let overlayOpen = false;
+	let lastEmittedRunningCount: number | null = null;
+	let unsubQuery: (() => void) | null = null;
+	let unsubOpen: (() => void) | null = null;
 
-	const updateWidget = () => {
-		const ctx = currentCtx;
-		if (!ctx || !ctx.hasUI) return;
-
-		const running = manager.list().filter((j) => j.status === "running");
-		if (running.length === 0) {
-			ctx.ui.setWidget(WIDGET_ID, undefined);
-			if (widgetTimer) {
-				clearInterval(widgetTimer);
-				widgetTimer = null;
-			}
+	const emitState = (force = false, overrideCount?: number) => {
+		const runningCount = overrideCount ?? manager.runningCount();
+		if (!force && runningCount === lastEmittedRunningCount) {
 			return;
 		}
+		lastEmittedRunningCount = runningCount;
+		pi.events.emit(BG_TASKS_STATE_EVENT, { runningCount });
+	};
 
-		const lines = running.slice(0, 3).map((job) => {
-			const elapsed = formatDuration(Date.now() - job.startedAt);
-			const preview = job.lastLine ? ` · ${truncateToWidth(stripTerminalSequences(job.lastLine), 50)}` : "";
-			return `● ${job.id} ${job.name}${preview} (${elapsed})`;
-		});
-		if (running.length > 3) {
-			lines.push(`  +${running.length - 3} more running (/bg to view)`);
+	const openBgOverlay = async (ctx: ExtensionContext, initialJobId?: string): Promise<void> => {
+		if (overlayOpen || shuttingDown || !ctx.hasUI || ctx.mode !== "tui") {
+			return;
 		}
-
-		ctx.ui.setWidget(WIDGET_ID, lines);
-
-		if (!widgetTimer) {
-			widgetTimer = setInterval(updateWidget, 1000);
+		overlayOpen = true;
+		try {
+			await ctx.ui.custom<void>(
+				(tui, theme, _keybindings, done) => new BgOverlayComponent(tui, theme, manager, done, initialJobId),
+				{
+					overlay: true,
+					overlayOptions: {
+						width: "88%",
+						maxHeight: "85%",
+						anchor: "center",
+					},
+				},
+			);
+		} finally {
+			overlayOpen = false;
 		}
+	};
+
+	const ensureEventSubscriptions = () => {
+		if (!unsubQuery) {
+			unsubQuery = pi.events.on(BG_TASKS_QUERY_EVENT, () => {
+				if (!shuttingDown) {
+					emitState(true);
+				}
+			});
+		}
+		if (!unsubOpen) {
+			unsubOpen = pi.events.on(BG_TASKS_OPEN_EVENT, () => {
+				if (currentCtx) {
+					void openBgOverlay(currentCtx);
+				}
+			});
+		}
+	};
+
+	const unsubscribeEvents = () => {
+		unsubQuery?.();
+		unsubQuery = null;
+		unsubOpen?.();
+		unsubOpen = null;
 	};
 
 	const manager = new BgTaskManager({
 		onUpdate: () => {
 			if (!shuttingDown) {
-				updateWidget();
+				emitState(false);
 			}
 		},
 		onWake: (event) => {
@@ -70,7 +99,7 @@ export default function (pi: ExtensionAPI) {
 				{
 					customType: "pi-bg-tasks",
 					content: lines.join("\n"),
-					display: true,
+					display: false,
 					details: { kind: "wake", jobId: event.job.id, pattern: event.pattern, wakeCount: event.wakeCount },
 				},
 				{ triggerTurn: true, deliverAs: "followUp" },
@@ -101,7 +130,7 @@ export default function (pi: ExtensionAPI) {
 				{
 					customType: "pi-bg-tasks",
 					content: parts.join("\n"),
-					display: true,
+					display: false,
 					details: { kind: "exit", jobId: job.id, status: job.status, exitCode: job.exitCode, logPath: job.logPath },
 				},
 				{ triggerTurn: true, deliverAs: "followUp" },
@@ -109,21 +138,19 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	ensureEventSubscriptions();
+
 	pi.on("session_start", (_event, ctx) => {
 		shuttingDown = false;
 		currentCtx = ctx;
-		updateWidget();
+		ensureEventSubscriptions();
+		emitState(true);
 	});
 
 	pi.on("session_shutdown", () => {
 		shuttingDown = true;
-		if (widgetTimer) {
-			clearInterval(widgetTimer);
-			widgetTimer = null;
-		}
-		if (currentCtx?.hasUI) {
-			currentCtx.ui.setWidget(WIDGET_ID, undefined);
-		}
+		unsubscribeEvents();
+		emitState(true, 0);
 		manager.killAll();
 		currentCtx = null;
 	});
@@ -271,16 +298,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const initialJobId = args && manager.get(args) ? args : undefined;
-			await ctx.ui.custom<void>(
-				(tui, theme, _keybindings, done) => new BgOverlayComponent(tui, theme, manager, done, initialJobId),
-				{
-					overlay: true,
-					overlayOptions: {
-						width: "85%",
-						maxHeight: "85%",
-					},
-				},
-			);
+			await openBgOverlay(ctx, initialJobId);
 		},
 	});
 }
