@@ -14,12 +14,16 @@
 .env.*
 !.envrc
 .secrets/
+.pi/
 
 # Nix / direnv generated files
 .devenv/
 .cache/
 result
 result-*
+
+# Python bytecode (agent-mesh daemon tests)
+__pycache__/
 
 # Logs / temporary files
 *.log
